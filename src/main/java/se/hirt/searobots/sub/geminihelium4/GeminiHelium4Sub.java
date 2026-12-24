@@ -1,0 +1,587 @@
+package se.hirt.searobots.sub.geminihelium4;
+
+import se.hirt.searobots.api.FiringSolution;
+import se.hirt.searobots.api.MatchConfig;
+import se.hirt.searobots.api.MatchContext;
+import se.hirt.searobots.api.MatchResult;
+import se.hirt.searobots.api.Pose;
+import se.hirt.searobots.api.Purpose;
+import se.hirt.searobots.api.StrategicWaypoint;
+import se.hirt.searobots.api.SubmarineController;
+import se.hirt.searobots.api.SubmarineInput;
+import se.hirt.searobots.api.SubmarineOutput;
+import se.hirt.searobots.api.TorpedoController;
+import se.hirt.searobots.api.TorpedoLaunchCommand;
+import se.hirt.searobots.api.Vec3;
+import se.hirt.searobots.api.Waypoint;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Clean-room Google Gemini Helium 4 submarine controller ({@code HL}).
+ * <p>
+ * Core principles:
+ * <ul>
+ *   <li>Physics-aware acoustic stealth: stays deep below surface noise and below cavitation speed,
+ *       uses thermocline barriers when evading/reloading and ducting when listening.</li>
+ *   <li>2D Kalman sensor fusion over active pings &amp; passive TMA with ping-flash awareness.</li>
+ *   <li>All-mode terrain avoidance (A* route planning + local multi-ray steering + keel safety).</li>
+ *   <li>Acoustic-aware torpedo evasion with ridge/thermocline exploitation and terminal jink.</li>
+ *   <li>Disciplined fire control: double-ping velocity lock, terrain-routed torpedo waypoints,
+ *       small proximity fuse for high damage, and committed post-launch FFI clear turn.</li>
+ * </ul>
+ */
+public final class GeminiHelium4Sub implements SubmarineController {
+
+	// ── Identity ─────────────────────────────────────────────────────
+
+	public static final String DISPLAY_NAME = "Gemini Helium 4";
+	public static final String SHORT_NAME = "HL";
+
+	// ── Tactical & Tuning Constants (iterated empirically) ───────────
+
+	private static final double DEFAULT_FUSE_RADIUS = 5.5;
+	private static final double MIN_FIRE_RANGE = 320.0;
+	private static final double MAX_FIRE_RANGE = 3_600.0;
+	private static final double PREFERRED_ENGAGE_RANGE = 1_650.0;
+	private static final double FIRE_ALIGN_RAD = Math.toRadians(22.0);
+	private static final double MAX_FIRE_UNCERTAINTY = 140.0;
+	private static final double MAX_FIRE_FIX_AGE_S = 8.0;
+	private static final long MIN_SHOT_SPACING_TICKS = 14 * 50; // 14s
+	private static final long SALVO_SECOND_DELAY_TICKS = 4 * 50; // 4s pincer second shot
+	private static final long POST_LAUNCH_CLEAR_TICKS = 18 * 50; // 18s committed FFI clear turn
+
+	private static final double BOUNDARY_MARGIN = 1_250.0;
+	private static final double FLOOR_CLEARANCE = 72.0;
+	private static final double WAYPOINT_ARRIVAL_M = 280.0;
+
+	private static final long SEARCH_PING_INTERVAL_TICKS = 26 * 50;
+	private static final long TRACK_PING_INTERVAL_TICKS = 12 * 50;
+	private static final long FIRE_LOCK_PING_INTERVAL_TICKS = 250; // 5s (engine cooldown)
+	private static final long EVADE_HOLD_TICKS = 16 * 50;
+	private static final long SILENT_WINDOW_TICKS = 4 * 50;
+
+	private static final double MAX_SUB_SPEED_REF = 15.0;
+
+	// ── Per-match state ──────────────────────────────────────────────
+
+	private MatchConfig config;
+	private AcousticNav nav;
+	private ContactFusion fusion;
+
+	private final List<StrategicWaypoint> objectives = new ArrayList<>();
+	private int objectiveIndex;
+
+	private List<Vec3> route = List.of();
+	private int routeIndex;
+	private Vec3 routeGoal;
+	private int patrolIndex;
+	private long lastPlanTick = -10_000;
+
+	private long lastPingTick = -10_000;
+	private long lastShotTick = -10_000;
+	private long lastLaunchClearUntil = -1;
+	private double postLaunchClearHeading;
+	private int salvoPending;
+	private long salvoNextTick = -1;
+	private boolean lastPincerLeft;
+
+	private long evadeUntilTick = -1;
+	private double evadeHeading;
+	private double evadeDepth = -260.0;
+	private long lastJinkToggleTick = -10_000;
+	private boolean jinkFlipped;
+	private long silentPulseEndTick = -1;
+
+	private int lastRecordedHp = 1000;
+	private double lastDamageHeading;
+	private long lastDamageEvadeUntil = -1;
+
+	public GeminiHelium4Sub() {
+	}
+
+	@Override
+	public String name() {
+		return DISPLAY_NAME;
+	}
+
+	@Override
+	public String shortName() {
+		return SHORT_NAME;
+	}
+
+	@Override
+	public TorpedoController createTorpedoController() {
+		return new HeliumTorpedo();
+	}
+
+	@Override
+	public void onMatchStart(MatchContext context) {
+		this.config = context.config();
+		this.nav = new AcousticNav(context.terrain(), config.battleArea(), context.thermalLayers(), config.ratedDepth());
+		this.fusion = new ContactFusion(config.maxSubSpeed());
+		this.fusion.reset(config.startingHp());
+
+		this.route = List.of();
+		this.routeIndex = 0;
+		this.routeGoal = null;
+		this.patrolIndex = 0;
+		this.objectiveIndex = 0;
+		this.lastPlanTick = -10_000;
+
+		this.lastPingTick = -10_000;
+		this.lastShotTick = -10_000;
+		this.lastLaunchClearUntil = -1;
+		this.postLaunchClearHeading = 0.0;
+		this.salvoPending = 0;
+		this.salvoNextTick = -1;
+		this.lastPincerLeft = false;
+
+		this.evadeUntilTick = -1;
+		this.evadeHeading = 0.0;
+		this.evadeDepth = -260.0;
+		this.lastJinkToggleTick = -10_000;
+		this.jinkFlipped = false;
+		this.silentPulseEndTick = -1;
+
+		this.lastRecordedHp = config.startingHp();
+		this.lastDamageEvadeUntil = -1;
+	}
+
+	@Override
+	public void setObjectives(List<StrategicWaypoint> mandatoryObjectives) {
+		objectives.clear();
+		if (mandatoryObjectives != null) {
+			objectives.addAll(mandatoryObjectives);
+		}
+		objectiveIndex = 0;
+		route = List.of();
+	}
+
+	@Override
+	public void onMatchEnd(MatchResult result) {
+		// All state resets cleanly in onMatchStart.
+	}
+
+	@Override
+	public void onTick(SubmarineInput input, SubmarineOutput output) {
+		long tick = input.tick();
+		Pose pose = input.self().pose();
+		Vec3 pos = pose.position();
+		int hp = input.self().hp();
+		int torpsLeft = input.self().torpedoesRemaining();
+		double speed = Math.abs(input.self().surgeSpeed());
+
+		// 1. Update sensor fusion (active/passive contacts, enemy pings, explosions, threats).
+		ContactFusion.TorpedoThreat threat = fusion.update(input);
+		if (fusion.hasTrack()) {
+			output.publishContactEstimate(fusion.toContactEstimate(tick));
+		}
+
+		// React if we took unexpected damage.
+		if (hp < lastRecordedHp) {
+			lastRecordedHp = hp;
+			if (threat != null) {
+				lastDamageHeading = pickEvadeHeading(pos, pose.heading(), threat.bearing, threat.range);
+			} else {
+				lastDamageHeading = GeoMath.normalizeAngle(pose.heading() + GeoMath.HALF_PI);
+			}
+			lastDamageEvadeUntil = tick + 12 * 50;
+		}
+
+		// 2. Refresh threat evasion state.
+		if (threat != null && threat.closingFast) {
+			double chosen = pickEvadeHeading(pos, pose.heading(), threat.bearing, threat.range);
+			// Terminal jink when enemy torpedo is close or SE spikes sharply!
+			boolean terminalDanger = (threat.active && threat.range < 420.0)
+					|| (!threat.active && threat.signalExcess > 48.0);
+			if (terminalDanger && tick - lastJinkToggleTick > 4 * 50) {
+				jinkFlipped = !jinkFlipped;
+				lastJinkToggleTick = tick;
+				double base = GeoMath.normalizeAngle(threat.bearing + (jinkFlipped ? Math.toRadians(115.0) : -Math.toRadians(115.0)));
+				evadeHeading = nav.boundaryDistance(pos.x(), pos.y()) > 700.0 ? base : chosen;
+			} else if (tick >= evadeUntilTick - 4 * 50) {
+				evadeHeading = chosen;
+			}
+			evadeUntilTick = tick + EVADE_HOLD_TICKS;
+			double threatZ = Double.isFinite(threat.depth) ? threat.depth : pos.z();
+			evadeDepth = nav.pickStealthDepth(pos.x(), pos.y(), threatZ, FLOOR_CLEARANCE, hp, config.startingHp());
+			if (terminalDanger) {
+				// Sharp vertical displacement during final dodge.
+				evadeDepth = pos.z() < -190.0 ? nav.clampOperatingDepth(-95.0, hp, config.startingHp())
+						: nav.clampOperatingDepth(-310.0, hp, config.startingHp());
+			}
+		}
+
+		double desiredHeading;
+		double desiredDepth;
+		double targetSpeed;
+		boolean engageClutch = true;
+		String status;
+
+		// 3. Mode arbitration: EVADE -> LAUNCH_CLEAR -> ENGAGE -> STALK/TRACK -> SEARCH
+		if (tick < evadeUntilTick || tick < lastDamageEvadeUntil) {
+			status = "EVADE";
+			desiredHeading = tick < evadeUntilTick ? evadeHeading : lastDamageHeading;
+			desiredDepth = evadeDepth;
+			targetSpeed = config.maxSubSpeed();
+		} else if (tick < lastLaunchClearUntil && salvoPending == 0) {
+			// Clear the launch lane and show beam aspect (keeps enemy off baffles while reloading!).
+			status = "CLEAR";
+			desiredHeading = postLaunchClearHeading;
+			desiredDepth = nav.pickStealthDepth(pos.x(), pos.y(), fusion.targetZ(), FLOOR_CLEARANCE, hp, config.startingHp());
+			// Quiet non-cavitating escape speed unless an enemy ping just hit us.
+			double cav = nav.cavitationSpeedAt(pos.z());
+			targetSpeed = (tick - fusion.lastEnemyPingTick() < 8 * 50) ? Math.min(config.maxSubSpeed(), cav + 3.0)
+					: Math.max(5.5, cav - 0.8);
+			// Keep situational picture alive gently while enemy is alive and our shot is finishing.
+			if (fusion.hasTrack() && fusion.secondsSinceActiveFix(tick) > 14.0 && torpsLeft > 0) {
+				maybePing(input, output, TRACK_PING_INTERVAL_TICKS);
+			}
+		} else if (fusion.hasTrack() && torpsLeft > 0) {
+			double dist = GeoMath.dist2(pos.x(), pos.y(), fusion.targetX(), fusion.targetY());
+			double fixAge = fusion.secondsSinceFix(tick);
+			double activeAge = fusion.secondsSinceActiveFix(tick);
+			double unc = fusion.uncertaintyRadius();
+			double brgToTarget = GeoMath.bearingTo(pos.x(), pos.y(), fusion.targetX(), fusion.targetY());
+
+			// Compute predicted intercept bearing for clean bow alignment.
+			double tGo = GeoMath.solveInterceptTime(fusion.targetX() - pos.x(), fusion.targetY() - pos.y(),
+					fusion.targetVx(), fusion.targetVy(), 22.0, 120.0);
+			double leadX = fusion.targetX() + fusion.targetVx() * tGo;
+			double leadY = fusion.targetY() + fusion.targetVy() * tGo;
+			double leadBearing = GeoMath.bearingTo(pos.x(), pos.y(), leadX, leadY);
+
+			boolean inEnvelope = dist >= MIN_FIRE_RANGE && dist <= MAX_FIRE_RANGE;
+			boolean readySalvoSecond = salvoPending > 0 && tick >= salvoNextTick;
+			boolean readyPrimary = canLaunchPrimary(tick, dist, fixAge, activeAge, unc);
+
+			if (readySalvoSecond || readyPrimary) {
+				status = "ENGAGE";
+				desiredHeading = leadBearing;
+				desiredDepth = nav.pickListeningDepth(pos.x(), pos.y(), fusion.targetZ(), FLOOR_CLEARANCE, hp, config.startingHp());
+				// Keep moderate speed so torpedo exits fast (speed + 3.0) without loud cavitation.
+				targetSpeed = Math.max(6.0, nav.cavitationSpeedAt(pos.z()) - 0.6);
+
+				double alignErr = GeoMath.angleDiffAbs(pose.heading(), leadBearing);
+				if (alignErr <= FIRE_ALIGN_RAD && nav.isSegmentClear(pos.x(), pos.y(),
+						pos.x() + Math.sin(pose.heading()) * 140.0, pos.y() + Math.cos(pose.heading()) * 140.0,
+						-28.0, 45.0)) {
+					launchTorpedo(input, output, leadX, leadY, pose, speed, readySalvoSecond);
+				}
+			} else if (inEnvelope) {
+				status = "FIRE_LOCK";
+				// Turn bow gently toward firing bearing while building crisp 2-ping velocity lock.
+				desiredHeading = leadBearing;
+				desiredDepth = nav.pickListeningDepth(pos.x(), pos.y(), fusion.targetZ(), FLOOR_CLEARANCE, hp, config.startingHp());
+				targetSpeed = Math.max(5.5, nav.cavitationSpeedAt(pos.z()) - 1.0);
+				if (activeAge >= FIRE_LOCK_PING_INTERVAL_TICKS / 50.0 || unc > MAX_FIRE_UNCERTAINTY) {
+					maybePing(input, output, FIRE_LOCK_PING_INTERVAL_TICKS);
+				}
+			} else if (dist > MAX_FIRE_RANGE) {
+				status = "CLOSE";
+				Vec3 wp = navigateTo(tick, pos, new Vec3(fusion.targetX(), fusion.targetY(),
+						nav.pickListeningDepth(pos.x(), pos.y(), fusion.targetZ(), FLOOR_CLEARANCE, hp, config.startingHp())),
+						Purpose.INTERCEPT, output);
+				desiredHeading = GeoMath.bearingTo(pos.x(), pos.y(), wp.x(), wp.y());
+				desiredDepth = wp.z();
+				double cav = nav.cavitationSpeedAt(pos.z());
+				targetSpeed = dist > 5_000.0 ? Math.min(config.maxSubSpeed(), cav + 2.5) : Math.max(6.5, cav - 0.5);
+				if (activeAge > 16.0) {
+					maybePing(input, output, TRACK_PING_INTERVAL_TICKS);
+				}
+			} else {
+				// Too close (< MIN_FIRE_RANGE): open gently on beam aspect so we can fire safely.
+				status = "STANDOFF";
+				desiredHeading = GeoMath.normalizeAngle(brgToTarget + Math.toRadians(115.0));
+				desiredDepth = nav.pickStealthDepth(pos.x(), pos.y(), fusion.targetZ(), FLOOR_CLEARANCE, hp, config.startingHp());
+				targetSpeed = nav.cavitationSpeedAt(pos.z()) - 0.5;
+			}
+		} else if (torpsLeft <= 0) {
+			// Out of ammo: maximize stealth & survivability.
+			status = "DISENGAGE";
+			if (fusion.hasTrack()) {
+				double away = GeoMath.bearingTo(fusion.targetX(), fusion.targetY(), pos.x(), pos.y());
+				desiredHeading = away;
+				desiredDepth = nav.pickStealthDepth(pos.x(), pos.y(), fusion.targetZ(), FLOOR_CLEARANCE, hp, config.startingHp());
+			} else {
+				Vec3 wp = nextPatrolWaypoint(tick, pos, hp, output);
+				desiredHeading = GeoMath.bearingTo(pos.x(), pos.y(), wp.x(), wp.y());
+				desiredDepth = wp.z();
+			}
+			targetSpeed = Math.max(4.5, nav.cavitationSpeedAt(pos.z()) - 2.0);
+		} else if (!Double.isNaN(fusion.lastPassiveBearing()) && fusion.secondsSincePassive(tick) < 35.0) {
+			status = "TRACK";
+			// Angle 28 deg off bearing (subtle TMA leg + clear baffles!) while getting a range-fix ping.
+			double b = fusion.lastPassiveBearing();
+			double side = ((tick / 1200) % 2 == 0) ? 1.0 : -1.0;
+			desiredHeading = GeoMath.normalizeAngle(b + side * Math.toRadians(28.0));
+			desiredDepth = nav.pickListeningDepth(pos.x(), pos.y(), -210.0, FLOOR_CLEARANCE, hp, config.startingHp());
+			targetSpeed = Math.max(5.0, nav.cavitationSpeedAt(pos.z()) - 1.5);
+			maybePing(input, output, TRACK_PING_INTERVAL_TICKS);
+		} else {
+			status = "SEARCH";
+			Vec3 wp = nextPatrolWaypoint(tick, pos, hp, output);
+			desiredHeading = GeoMath.bearingTo(pos.x(), pos.y(), wp.x(), wp.y());
+			desiredDepth = wp.z();
+
+			// Gentle baffle-clearing weave while cruising deep & quiet.
+			double weave = Math.sin(tick * 0.004) * Math.toRadians(16.0);
+			if (GeoMath.dist2(pos.x(), pos.y(), wp.x(), wp.y()) > 900.0) {
+				desiredHeading = GeoMath.normalizeAngle(desiredHeading + weave);
+			}
+
+			// Periodic silent drift-and-listen pulses to maximize passive detection range.
+			if (tick % (22 * 50) == 0 && tick > 500) {
+				silentPulseEndTick = tick + SILENT_WINDOW_TICKS;
+			}
+			if (tick < silentPulseEndTick) {
+				engageClutch = false;
+				targetSpeed = 0.0;
+			} else {
+				targetSpeed = Math.max(6.2, nav.cavitationSpeedAt(pos.z()) - 0.8);
+			}
+			maybePing(input, output, SEARCH_PING_INTERVAL_TICKS);
+		}
+
+		// 4. All-mode terrain & battle-area safety overrides.
+		double shallowCeiling = Math.min(-72.0, desiredDepth + 35.0);
+		desiredHeading = nav.steerSafeHeading(pos.x(), pos.y(), pose.heading(), desiredHeading, speed,
+				BOUNDARY_MARGIN, shallowCeiling);
+		desiredDepth = nav.safeTargetDepthAhead(pos.x(), pos.y(), desiredHeading, speed, desiredDepth,
+				Math.max(FLOOR_CLEARANCE, input.recommendedTerrainClearance()), hp, config.startingHp());
+
+		output.setStatus(status);
+		steer(pose, speed, desiredHeading, desiredDepth, targetSpeed, engageClutch, output);
+	}
+
+	private boolean canLaunchPrimary(long tick, double dist, double fixAge, double activeAge, double uncertainty) {
+		if (salvoPending > 0) {
+			return false;
+		}
+		if (dist < MIN_FIRE_RANGE || dist > MAX_FIRE_RANGE) {
+			return false;
+		}
+		if (tick - lastShotTick < MIN_SHOT_SPACING_TICKS) {
+			return false;
+		}
+		if (fixAge > MAX_FIRE_FIX_AGE_S || uncertainty > MAX_FIRE_UNCERTAINTY) {
+			return false;
+		}
+		// Require reasonably fresh active lock (or very tight fused track) so we don't waste torps.
+		if (activeAge > 9.5 && uncertainty > 70.0) {
+			return false;
+		}
+		// Don't stack more than 2 own torpedoes simultaneously unless range is short and enemy alive.
+		if (fusion.activeOwnTorpedoes() >= 2) {
+			return false;
+		}
+		return true;
+	}
+
+	private void launchTorpedo(SubmarineInput input, SubmarineOutput output, double leadX, double leadY,
+			Pose pose, double speed, boolean isSalvoSecond) {
+		long tick = input.tick();
+		Vec3 pos = pose.position();
+		double targetZ = nav.clampOperatingDepth(fusion.targetZ(), 1000, 1000);
+		double dist = GeoMath.dist2(pos.x(), pos.y(), fusion.targetX(), fusion.targetY());
+		double launchHeading = pose.heading();
+
+		// Pre-plan a committed beam-clear turn so parent sub and torpedo separate cleanly (FFI!).
+		double clearHeading = chooseClearHeading(pos, launchHeading);
+		double evadeSpeed = Math.max(6.5, nav.cavitationSpeedAt(pos.z()) - 0.5);
+
+		// Silent sprint: keep torpedo quiet until within acquisition distance of predicted enemy
+		// (reduces early warning while staying guaranteed to acquire well before terminal turn).
+		double silentUntil = GeoMath.clamp(dist * 0.52, 950.0, 2_000.0);
+
+		// Slight lateral pincer offset on 2-torpedo salvos to trap turning targets.
+		double lateralBias = 0.0;
+		int torpsRemaining = input.self().torpedoesRemaining();
+		if (isSalvoSecond) {
+			lateralBias = lastPincerLeft ? -110.0 : 110.0;
+			salvoPending = 0;
+		} else if (torpsRemaining >= 4 && dist >= 950.0 && dist <= 2_900.0
+				&& fusion.estimatedEnemyHp() > 400 && fusion.activeOwnTorpedoes() == 0) {
+			lastPincerLeft = !lastPincerLeft;
+			lateralBias = lastPincerLeft ? 110.0 : -110.0;
+			salvoPending = 1;
+			salvoNextTick = tick + SALVO_SECOND_DELAY_TICKS;
+		}
+
+		// Compute up to 3 compact A* waypoints for terrain-hugging / island-bypassing transit.
+		List<Vec3> twps = nav.planTorpedoWaypoints(pos.x(), pos.y(), leadX, leadY, targetZ, 3);
+		List<double[]> compact = new ArrayList<>(twps.size());
+		for (Vec3 w : twps) {
+			compact.add(new double[]{w.x(), w.y()});
+		}
+
+		double svx = Math.sin(pose.heading()) * speed;
+		double svy = Math.cos(pose.heading()) * speed;
+		TorpedoMission mission = new TorpedoMission(
+				fusion.targetX(), fusion.targetY(), targetZ, fusion.targetVx(), fusion.targetVy(),
+				pos.x(), pos.y(), pos.z(), svx, svy,
+				clearHeading, evadeSpeed, tick,
+				silentUntil, DEFAULT_FUSE_RADIUS, lateralBias, compact);
+
+		output.publishFiringSolution(new FiringSolution(fusion.targetX(), fusion.targetY(),
+				fusion.targetHeading(), fusion.targetSpeed(), fusion.solutionQuality(tick)));
+		output.launchTorpedo(new TorpedoLaunchCommand(launchHeading, 0.0, DEFAULT_FUSE_RADIUS, mission.encode()));
+
+		fusion.registerOwnLaunch(tick, pos.x(), pos.y(), launchHeading, leadX, leadY);
+		lastShotTick = tick;
+		if (salvoPending == 0) {
+			postLaunchClearHeading = clearHeading;
+			lastLaunchClearUntil = tick + POST_LAUNCH_CLEAR_TICKS;
+		}
+	}
+
+	private double chooseClearHeading(Vec3 pos, double launchHeading) {
+		double left = GeoMath.normalizeAngle(launchHeading - Math.toRadians(72.0));
+		double right = GeoMath.normalizeAngle(launchHeading + Math.toRadians(72.0));
+		double leftSpace = nav.boundaryDistance(pos.x() + Math.sin(left) * 900.0, pos.y() + Math.cos(left) * 900.0);
+		double rightSpace = nav.boundaryDistance(pos.x() + Math.sin(right) * 900.0, pos.y() + Math.cos(right) * 900.0);
+		double leftFloor = nav.floorAt(pos.x() + Math.sin(left) * 600.0, pos.y() + Math.cos(left) * 600.0);
+		double rightFloor = nav.floorAt(pos.x() + Math.sin(right) * 600.0, pos.y() + Math.cos(right) * 600.0);
+		double scoreL = leftSpace - Math.max(0.0, leftFloor + 120.0) * 6.0;
+		double scoreR = rightSpace - Math.max(0.0, rightFloor + 120.0) * 6.0;
+		return scoreL >= scoreR ? left : right;
+	}
+
+	private double pickEvadeHeading(Vec3 pos, double currentHeading, double threatBearing, double threatRange) {
+		// Beam-stern quarter options (~105° off threat bearing).
+		double left = GeoMath.normalizeAngle(threatBearing - Math.toRadians(105.0));
+		double right = GeoMath.normalizeAngle(threatBearing + Math.toRadians(105.0));
+
+		double scoreL = scoreEvadeOption(pos, currentHeading, threatBearing, threatRange, left);
+		double scoreR = scoreEvadeOption(pos, currentHeading, threatBearing, threatRange, right);
+		return scoreL >= scoreR ? left : right;
+	}
+
+	private double scoreEvadeOption(Vec3 pos, double currentHeading, double threatBearing, double threatRange, double cand) {
+		double px = pos.x() + Math.sin(cand) * 650.0;
+		double py = pos.y() + Math.cos(cand) * 650.0;
+		double bDist = nav.boundaryDistance(px, py);
+		double floor = nav.floorAt(px, py);
+		double turnCost = GeoMath.angleDiffAbs(currentHeading, cand) * 260.0;
+
+		double ridgeBonus = 0.0;
+		if (threatRange > 150.0) {
+			double tx = pos.x() + Math.sin(threatBearing) * Math.min(threatRange, 1_500.0);
+			double ty = pos.y() + Math.cos(threatBearing) * Math.min(threatRange, 1_500.0);
+			double occ = nav.estimateTerrainOcclusionDb(px, py, pos.z(), tx, ty, pos.z(), 80.0);
+			ridgeBonus = Math.min(occ, 60.0) * 14.0;
+		}
+		double shallowPenalty = floor > -95.0 ? (floor + 95.0) * 25.0 : 0.0;
+		double wallPenalty = bDist < 850.0 ? (850.0 - bDist) * 1.8 : 0.0;
+		return bDist * 0.6 + ridgeBonus - turnCost - shallowPenalty - wallPenalty;
+	}
+
+	private void maybePing(SubmarineInput input, SubmarineOutput output, long minIntervalTicks) {
+		if (input.activeSonarCooldownTicks() == 0 && input.tick() - lastPingTick >= minIntervalTicks) {
+			output.activeSonarPing();
+			lastPingTick = input.tick();
+		}
+	}
+
+	private Vec3 navigateTo(long tick, Vec3 pos, Vec3 goal, Purpose purpose, SubmarineOutput output) {
+		boolean needReplan = routeIndex >= route.size()
+				|| routeGoal == null
+				|| GeoMath.dist2(routeGoal.x(), routeGoal.y(), goal.x(), goal.y()) > 450.0
+				|| (tick - lastPlanTick > 10 * 50 && purpose == Purpose.INTERCEPT);
+		if (needReplan && tick - lastPlanTick > 100) {
+			route = nav.planSubRoute(pos.x(), pos.y(), goal.x(), goal.y(), goal.z());
+			routeIndex = 0;
+			routeGoal = goal;
+			lastPlanTick = tick;
+		}
+		while (routeIndex < route.size()
+				&& GeoMath.dist2(pos.x(), pos.y(), route.get(routeIndex).x(), route.get(routeIndex).y()) < WAYPOINT_ARRIVAL_M) {
+			routeIndex++;
+		}
+		Vec3 next = routeIndex < route.size() ? route.get(routeIndex) : goal;
+		publishRoute(output, purpose);
+		return next;
+	}
+
+	private Vec3 nextPatrolWaypoint(long tick, Vec3 pos, int hp, SubmarineOutput output) {
+		if (objectiveIndex < objectives.size()) {
+			StrategicWaypoint obj = objectives.get(objectiveIndex);
+			if (GeoMath.dist2(pos.x(), pos.y(), obj.x(), obj.y()) < obj.arrivalRadius() + 100.0) {
+				objectiveIndex++;
+				route = List.of();
+			} else {
+				return navigateTo(tick, pos,
+						new Vec3(obj.x(), obj.y(), nav.clampOperatingDepth(obj.preferredDepth(), hp, config.startingHp())),
+						obj.purpose(), output);
+			}
+		}
+
+		// Sweep a figure-8 / diamond inside safe radius covering the whole arena efficiently.
+		if (routeIndex >= route.size()) {
+			double r = Math.max(1_800.0, nav.areaExtent() * 0.50);
+			double[][] pts = {
+					{r * 0.65, r * 0.65},
+					{-r * 0.65, r * 0.65},
+					{0.0, 0.0},
+					{r * 0.72, -r * 0.55},
+					{-r * 0.72, -r * 0.55},
+					{0.0, r * 0.25}
+			};
+			double[] target = pts[patrolIndex++ % pts.length];
+			double z = nav.pickStealthDepth(target[0], target[1], -180.0, FLOOR_CLEARANCE, hp, config.startingHp());
+			route = nav.planSubRoute(pos.x(), pos.y(), target[0], target[1], z);
+			routeIndex = 0;
+			routeGoal = new Vec3(target[0], target[1], z);
+			lastPlanTick = tick;
+		}
+		while (routeIndex < route.size()
+				&& GeoMath.dist2(pos.x(), pos.y(), route.get(routeIndex).x(), route.get(routeIndex).y()) < WAYPOINT_ARRIVAL_M) {
+			routeIndex++;
+		}
+		Vec3 next = routeIndex < route.size() ? route.get(routeIndex) : (routeGoal != null ? routeGoal : new Vec3(0, 0, -210));
+		publishRoute(output, Purpose.PATROL);
+		return next;
+	}
+
+	private void publishRoute(SubmarineOutput output, Purpose purpose) {
+		for (int i = routeIndex; i < route.size(); i++) {
+			Vec3 wp = route.get(i);
+			output.publishWaypoint(new Waypoint(wp.x(), wp.y(), wp.z(), i == routeIndex));
+		}
+		if (!route.isEmpty()) {
+			Vec3 g = route.getLast();
+			output.publishStrategicWaypoint(new Waypoint(g.x(), g.y(), g.z(), true), purpose);
+		}
+	}
+
+	private static void steer(Pose pose, double currentSpeed, double desiredHeading, double desiredDepth,
+			double targetSpeed, boolean engageClutch, SubmarineOutput output) {
+		double headingErr = GeoMath.shortestAngleDelta(pose.heading(), desiredHeading);
+		double rudder = GeoMath.clamp(headingErr / Math.toRadians(28.0), -1.0, 1.0);
+
+		double depthErr = desiredDepth - pose.position().z();
+		double maxPitch = Math.abs(depthErr) > 65.0 ? Math.toRadians(23.0) : Math.toRadians(17.0);
+		double targetPitch = GeoMath.clamp(depthErr / 95.0, -maxPitch, maxPitch);
+		double pitchErr = targetPitch - pose.pitch();
+		double sternPlanes = GeoMath.clamp(pitchErr / Math.toRadians(11.0), -1.0, 1.0);
+
+		double throttle;
+		if (!engageClutch) {
+			throttle = 0.0;
+		} else {
+			// Quadratic drag model: steady-state throttle ≈ (v / v_max)^2, with gentle proportional trim.
+			double vFrac = GeoMath.clamp(targetSpeed / MAX_SUB_SPEED_REF, 0.0, 1.0);
+			double ff = vFrac * vFrac;
+			double speedErr = targetSpeed - currentSpeed;
+			throttle = GeoMath.clamp(ff + speedErr * 0.14, 0.0, 1.0);
+		}
+
+		output.setEngineClutch(engageClutch);
+		output.setThrottle(throttle);
+		output.setRudder(rudder);
+		output.setSternPlanes(sternPlanes);
+		output.setBallast(0.5);
+	}
+}
