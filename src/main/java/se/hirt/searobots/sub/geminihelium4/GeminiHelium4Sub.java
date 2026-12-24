@@ -41,19 +41,19 @@ public final class GeminiHelium4Sub implements SubmarineController {
 
 	// ── Tactical & Tuning Constants (iterated empirically) ───────────
 
-	private static final double DEFAULT_FUSE_RADIUS = 5.5;
+	private static final double DEFAULT_FUSE_RADIUS = 5.0;
 	private static final double MIN_FIRE_RANGE = 320.0;
-	private static final double MAX_FIRE_RANGE = 3_600.0;
-	private static final double PREFERRED_ENGAGE_RANGE = 1_650.0;
+	private static final double MAX_FIRE_RANGE = 3_400.0;
+	private static final double TAIL_RUN_MIN_RANGE = 1_980.0;
 	private static final double FIRE_ALIGN_RAD = Math.toRadians(22.0);
 	private static final double MAX_FIRE_UNCERTAINTY = 140.0;
 	private static final double MAX_FIRE_FIX_AGE_S = 8.0;
 	private static final long MIN_SHOT_SPACING_TICKS = 14 * 50; // 14s
-	private static final long SALVO_SECOND_DELAY_TICKS = 4 * 50; // 4s pincer second shot
+	private static final long SALVO_SECOND_DELAY_TICKS = 275; // 5.5s (~125m separation, outside 50m blast!)
 	private static final long POST_LAUNCH_CLEAR_TICKS = 18 * 50; // 18s committed FFI clear turn
 
-	private static final double BOUNDARY_MARGIN = 1_250.0;
-	private static final double FLOOR_CLEARANCE = 72.0;
+	private static final double BOUNDARY_MARGIN = 1_300.0;
+	private static final double FLOOR_CLEARANCE = 88.0;
 	private static final double WAYPOINT_ARRIVAL_M = 280.0;
 
 	private static final long SEARCH_PING_INTERVAL_TICKS = 26 * 50;
@@ -89,9 +89,10 @@ public final class GeminiHelium4Sub implements SubmarineController {
 
 	private long evadeUntilTick = -1;
 	private double evadeHeading;
-	private double evadeDepth = -260.0;
-	private long lastJinkToggleTick = -10_000;
-	private boolean jinkFlipped;
+	private double evadeDepth = -230.0;
+	private boolean evadeCommittedJink;
+	private boolean evadeTailRunning;
+	private int evadeSide; // -1 = port break, +1 = starboard break, 0 = unset
 	private long silentPulseEndTick = -1;
 
 	private int lastRecordedHp = 1000;
@@ -140,9 +141,10 @@ public final class GeminiHelium4Sub implements SubmarineController {
 
 		this.evadeUntilTick = -1;
 		this.evadeHeading = 0.0;
-		this.evadeDepth = -260.0;
-		this.lastJinkToggleTick = -10_000;
-		this.jinkFlipped = false;
+		this.evadeDepth = -230.0;
+		this.evadeCommittedJink = false;
+		this.evadeTailRunning = false;
+		this.evadeSide = 0;
 		this.silentPulseEndTick = -1;
 
 		this.lastRecordedHp = config.startingHp();
@@ -183,35 +185,76 @@ public final class GeminiHelium4Sub implements SubmarineController {
 		if (hp < lastRecordedHp) {
 			lastRecordedHp = hp;
 			if (threat != null) {
-				lastDamageHeading = pickEvadeHeading(pos, pose.heading(), threat.bearing, threat.range);
+				lastDamageHeading = pickEvadeHeading(pos, pose.heading(), threat.bearing, threat.range, 130.0);
 			} else {
 				lastDamageHeading = GeoMath.normalizeAngle(pose.heading() + GeoMath.HALF_PI);
 			}
 			lastDamageEvadeUntil = tick + 12 * 50;
 		}
 
-		// 2. Refresh threat evasion state.
+		// 2. Refresh sticky threat evasion state (prevents 1-tick active->passive overwrites!).
+		// Physics: torp 23 m/s vs sub 15 m/s -> closing = 8 m/s -> fuel 240s max closure = 1920 m.
+		// Sticky TAIL_RUN holds 180° away continuously using remembered active range across pings!
 		if (threat != null && threat.closingFast) {
-			double chosen = pickEvadeHeading(pos, pose.heading(), threat.bearing, threat.range);
-			// Terminal jink when enemy torpedo is close or SE spikes sharply!
-			boolean terminalDanger = (threat.active && threat.range < 420.0)
-					|| (!threat.active && threat.signalExcess > 48.0);
-			if (terminalDanger && tick - lastJinkToggleTick > 4 * 50) {
-				jinkFlipped = !jinkFlipped;
-				lastJinkToggleTick = tick;
-				double base = GeoMath.normalizeAngle(threat.bearing + (jinkFlipped ? Math.toRadians(115.0) : -Math.toRadians(115.0)));
-				evadeHeading = nav.boundaryDistance(pos.x(), pos.y()) > 700.0 ? base : chosen;
-			} else if (tick >= evadeUntilTick - 4 * 50) {
-				evadeHeading = chosen;
+			salvoPending = 0;
+			// Ping on cooldown during evasion so active range stays continuously fresh (no baffle penalty!).
+			if (input.activeSonarCooldownTicks() == 0) {
+				output.activeSonarPing();
+				lastPingTick = tick;
 			}
+			double estRange = fusion.estimatedTorpedoRange(tick, threat, evadeTailRunning);
+			boolean confirmedDistant = estRange >= TAIL_RUN_MIN_RANGE;
+			boolean terminalDanger = (estRange >= 0.0 && estRange < 380.0)
+					|| (!threat.active && threat.signalExcess >= 58.0);
+
+			double refBearing = threat.active ? threat.bearing
+					: (Double.isNaN(fusion.lastActiveTorpBearing(tick)) ? threat.bearing : fusion.lastActiveTorpBearing(tick));
+
+			if (confirmedDistant) {
+				// Optional quick snap-shot before tail-running if already aligned on a fresh enemy track.
+				if (!evadeTailRunning && torpsLeft > 0 && fusion.hasTrack() && fusion.activeOwnTorpedoes() < 2
+						&& tick - lastShotTick >= MIN_SHOT_SPACING_TICKS
+						&& fusion.secondsSinceFix(tick) <= 6.0 && fusion.uncertaintyRadius() <= 110.0) {
+					double dEnemy = GeoMath.dist2(pos.x(), pos.y(), fusion.targetX(), fusion.targetY());
+					if (dEnemy >= MIN_FIRE_RANGE && dEnemy <= MAX_FIRE_RANGE) {
+						double tGo = GeoMath.solveInterceptTime(fusion.targetX() - pos.x(), fusion.targetY() - pos.y(),
+								fusion.targetVx(), fusion.targetVy(), 22.0, 120.0);
+						double lx = fusion.targetX() + fusion.targetVx() * tGo;
+						double ly = fusion.targetY() + fusion.targetVy() * tGo;
+						double lb = GeoMath.bearingTo(pos.x(), pos.y(), lx, ly);
+						if (GeoMath.angleDiffAbs(pose.heading(), lb) <= Math.toRadians(18.0)) {
+							launchTorpedo(input, output, lx, ly, pose, speed, false);
+						}
+					}
+				}
+				evadeTailRunning = true;
+				evadeCommittedJink = false;
+				evadeSide = 0;
+				evadeHeading = pickTailRunHeading(pos, pose.heading(), refBearing);
+			} else if (terminalDanger && !evadeCommittedJink) {
+				evadeTailRunning = false;
+				evadeCommittedJink = true;
+				evadeSide = chooseEvadeSide(pos, pose.heading(), refBearing, estRange, 102.0);
+				evadeHeading = GeoMath.normalizeAngle(refBearing + evadeSide * Math.toRadians(102.0));
+			} else if (!evadeCommittedJink) {
+				evadeTailRunning = false;
+				if (evadeSide == 0 || nav.boundaryDistance(pos.x(), pos.y()) < 850.0) {
+					evadeSide = chooseEvadeSide(pos, pose.heading(), refBearing, estRange, 112.0);
+				}
+				evadeHeading = GeoMath.normalizeAngle(refBearing + evadeSide * Math.toRadians(112.0));
+			}
+
 			evadeUntilTick = tick + EVADE_HOLD_TICKS;
 			double threatZ = Double.isFinite(threat.depth) ? threat.depth : pos.z();
 			evadeDepth = nav.pickStealthDepth(pos.x(), pos.y(), threatZ, FLOOR_CLEARANCE, hp, config.startingHp());
 			if (terminalDanger) {
-				// Sharp vertical displacement during final dodge.
-				evadeDepth = pos.z() < -190.0 ? nav.clampOperatingDepth(-95.0, hp, config.startingHp())
-						: nav.clampOperatingDepth(-310.0, hp, config.startingHp());
+				double shiftZ = pos.z() < -180.0 ? -95.0 : -290.0;
+				evadeDepth = nav.clampOperatingDepth(shiftZ, hp, config.startingHp());
 			}
+		} else if (tick >= evadeUntilTick) {
+			evadeCommittedJink = false;
+			evadeTailRunning = false;
+			evadeSide = 0;
 		}
 
 		double desiredHeading;
@@ -265,9 +308,10 @@ public final class GeminiHelium4Sub implements SubmarineController {
 				targetSpeed = Math.max(6.0, nav.cavitationSpeedAt(pos.z()) - 0.6);
 
 				double alignErr = GeoMath.angleDiffAbs(pose.heading(), leadBearing);
+				double obstacleFloorLimit = Math.min(-30.0, pos.z() + 20.0);
 				if (alignErr <= FIRE_ALIGN_RAD && nav.isSegmentClear(pos.x(), pos.y(),
-						pos.x() + Math.sin(pose.heading()) * 140.0, pos.y() + Math.cos(pose.heading()) * 140.0,
-						-28.0, 45.0)) {
+						pos.x() + Math.sin(pose.heading()) * 115.0, pos.y() + Math.cos(pose.heading()) * 115.0,
+						obstacleFloorLimit, 35.0)) {
 					launchTorpedo(input, output, leadX, leadY, pose, speed, readySalvoSecond);
 				}
 			} else if (inEnvelope) {
@@ -287,8 +331,11 @@ public final class GeminiHelium4Sub implements SubmarineController {
 				desiredHeading = GeoMath.bearingTo(pos.x(), pos.y(), wp.x(), wp.y());
 				desiredDepth = wp.z();
 				double cav = nav.cavitationSpeedAt(pos.z());
-				targetSpeed = dist > 5_000.0 ? Math.min(config.maxSubSpeed(), cav + 2.5) : Math.max(6.5, cav - 0.5);
-				if (activeAge > 16.0) {
+				// Close briskly when enemy already hears us / pings us so we enter our optimal range faster.
+				boolean enemyAware = tick - fusion.lastEnemyPingTick() < 25 * 50;
+				targetSpeed = (dist > 4_400.0 || enemyAware) ? Math.min(config.maxSubSpeed(), cav + 3.5)
+						: Math.max(7.2, cav - 0.3);
+				if (activeAge > 14.0) {
 					maybePing(input, output, TRACK_PING_INTERVAL_TICKS);
 				}
 			} else {
@@ -345,15 +392,36 @@ public final class GeminiHelium4Sub implements SubmarineController {
 			maybePing(input, output, SEARCH_PING_INTERVAL_TICKS);
 		}
 
-		// 4. All-mode terrain & battle-area safety overrides.
+		// 4. All-mode terrain & battle-area safety overrides (check BOTH desired & actual headings!).
+		boolean strictEngage = "ENGAGE".equals(status);
 		double shallowCeiling = Math.min(-72.0, desiredDepth + 35.0);
-		desiredHeading = nav.steerSafeHeading(pos.x(), pos.y(), pose.heading(), desiredHeading, speed,
-				BOUNDARY_MARGIN, shallowCeiling);
-		desiredDepth = nav.safeTargetDepthAhead(pos.x(), pos.y(), desiredHeading, speed, desiredDepth,
+		desiredHeading = nav.steerSafeHeading(pos.x(), pos.y(), pos.z(), pose.heading(), desiredHeading, speed,
+				BOUNDARY_MARGIN, shallowCeiling, strictEngage);
+		desiredDepth = nav.safeTargetDepthAhead(pos.x(), pos.y(), pose.heading(), desiredHeading, speed, desiredDepth,
 				Math.max(FLOOR_CLEARANCE, input.recommendedTerrainClearance()), hp, config.startingHp());
 
+		// Speed governor & emergency brake against steep cliff faces along actual heading (impact energy ~ v^2!).
+		double cliffDist = nav.cliffDistanceAhead(pos.x(), pos.y(), pos.z(), pose.heading(), 24.0, 280.0 + speed * 15.0);
+		boolean reverseBrake = false;
+		if (cliffDist < 105.0) {
+			if (speed > 4.2) {
+				reverseBrake = true;
+			}
+			targetSpeed = 1.5;
+			desiredDepth = Math.max(desiredDepth, Math.min(-40.0, pos.z() + 65.0));
+		} else if (cliffDist < 220.0) {
+			targetSpeed = Math.min(targetSpeed, 4.8);
+		} else if (cliffDist < 340.0) {
+			targetSpeed = Math.min(targetSpeed, 8.2);
+		}
+
+		// Prevent broaching straight out to z=0 during steep climbs.
+		if (pos.z() > -50.0) {
+			desiredDepth = Math.min(desiredDepth, -54.0);
+		}
+
 		output.setStatus(status);
-		steer(pose, speed, desiredHeading, desiredDepth, targetSpeed, engageClutch, output);
+		steer(pose, speed, desiredHeading, desiredDepth, targetSpeed, engageClutch, reverseBrake, output);
 	}
 
 	private boolean canLaunchPrimary(long tick, double dist, double fixAge, double activeAge, double uncertainty) {
@@ -392,9 +460,10 @@ public final class GeminiHelium4Sub implements SubmarineController {
 		double clearHeading = chooseClearHeading(pos, launchHeading);
 		double evadeSpeed = Math.max(6.5, nav.cavitationSpeedAt(pos.z()) - 0.5);
 
-		// Silent sprint: keep torpedo quiet until within acquisition distance of predicted enemy
-		// (reduces early warning while staying guaranteed to acquire well before terminal turn).
-		double silentUntil = GeoMath.clamp(dist * 0.52, 950.0, 2_000.0);
+		// Keep torpedo quiet only until safely clear of launch area (5s), then ping continuously
+		// because high-speed torpedo is already passively audible in open water; continuous lock
+		// prevents missing evasive turns during long sprints!
+		double silentUntil = 9_999.0;
 
 		// Slight lateral pincer offset on 2-torpedo salvos to trap turning targets.
 		double lateralBias = 0.0;
@@ -438,25 +507,42 @@ public final class GeminiHelium4Sub implements SubmarineController {
 	}
 
 	private double chooseClearHeading(Vec3 pos, double launchHeading) {
-		double left = GeoMath.normalizeAngle(launchHeading - Math.toRadians(72.0));
-		double right = GeoMath.normalizeAngle(launchHeading + Math.toRadians(72.0));
-		double leftSpace = nav.boundaryDistance(pos.x() + Math.sin(left) * 900.0, pos.y() + Math.cos(left) * 900.0);
-		double rightSpace = nav.boundaryDistance(pos.x() + Math.sin(right) * 900.0, pos.y() + Math.cos(right) * 900.0);
-		double leftFloor = nav.floorAt(pos.x() + Math.sin(left) * 600.0, pos.y() + Math.cos(left) * 600.0);
-		double rightFloor = nav.floorAt(pos.x() + Math.sin(right) * 600.0, pos.y() + Math.cos(right) * 600.0);
-		double scoreL = leftSpace - Math.max(0.0, leftFloor + 120.0) * 6.0;
-		double scoreR = rightSpace - Math.max(0.0, rightFloor + 120.0) * 6.0;
+		double left = GeoMath.normalizeAngle(launchHeading - Math.toRadians(118.0));
+		double right = GeoMath.normalizeAngle(launchHeading + Math.toRadians(118.0));
+		double leftSpace = nav.boundaryDistance(pos.x() + Math.sin(left) * 1_100.0, pos.y() + Math.cos(left) * 1_100.0);
+		double rightSpace = nav.boundaryDistance(pos.x() + Math.sin(right) * 1_100.0, pos.y() + Math.cos(right) * 1_100.0);
+		double leftFloor = nav.floorAt(pos.x() + Math.sin(left) * 700.0, pos.y() + Math.cos(left) * 700.0);
+		double rightFloor = nav.floorAt(pos.x() + Math.sin(right) * 700.0, pos.y() + Math.cos(right) * 700.0);
+		double scoreL = leftSpace - Math.max(0.0, leftFloor + 140.0) * 6.0;
+		double scoreR = rightSpace - Math.max(0.0, rightFloor + 140.0) * 6.0;
 		return scoreL >= scoreR ? left : right;
 	}
 
-	private double pickEvadeHeading(Vec3 pos, double currentHeading, double threatBearing, double threatRange) {
-		// Beam-stern quarter options (~105° off threat bearing).
-		double left = GeoMath.normalizeAngle(threatBearing - Math.toRadians(105.0));
-		double right = GeoMath.normalizeAngle(threatBearing + Math.toRadians(105.0));
+	private double pickTailRunHeading(Vec3 pos, double currentHeading, double threatBearing) {
+		// Straight away (180°) with smooth tangential arc when approaching the arena edge.
+		double away = GeoMath.normalizeAngle(threatBearing + Math.PI);
+		double bDist = nav.boundaryDistance(pos.x() + Math.sin(away) * 1_900.0, pos.y() + Math.cos(away) * 1_900.0);
+		if (bDist > 900.0 && nav.floorAt(pos.x() + Math.sin(away) * 900.0, pos.y() + Math.cos(away) * 900.0) < -100.0) {
+			return away;
+		}
+		int side = chooseEvadeSide(pos, currentHeading, threatBearing, 2_200.0, 140.0);
+		return GeoMath.normalizeAngle(threatBearing + side * Math.toRadians(140.0));
+	}
 
+	private int chooseEvadeSide(Vec3 pos, double currentHeading, double threatBearing, double threatRange,
+			double offAngleDeg) {
+		double off = Math.toRadians(offAngleDeg);
+		double left = GeoMath.normalizeAngle(threatBearing - off);
+		double right = GeoMath.normalizeAngle(threatBearing + off);
 		double scoreL = scoreEvadeOption(pos, currentHeading, threatBearing, threatRange, left);
 		double scoreR = scoreEvadeOption(pos, currentHeading, threatBearing, threatRange, right);
-		return scoreL >= scoreR ? left : right;
+		return scoreL >= scoreR ? -1 : 1;
+	}
+
+	private double pickEvadeHeading(Vec3 pos, double currentHeading, double threatBearing, double threatRange,
+			double offAngleDeg) {
+		int side = chooseEvadeSide(pos, currentHeading, threatBearing, threatRange, offAngleDeg);
+		return GeoMath.normalizeAngle(threatBearing + side * Math.toRadians(offAngleDeg));
 	}
 
 	private double scoreEvadeOption(Vec3 pos, double currentHeading, double threatBearing, double threatRange, double cand) {
@@ -557,18 +643,25 @@ public final class GeminiHelium4Sub implements SubmarineController {
 	}
 
 	private static void steer(Pose pose, double currentSpeed, double desiredHeading, double desiredDepth,
-			double targetSpeed, boolean engageClutch, SubmarineOutput output) {
+			double targetSpeed, boolean engageClutch, boolean reverseBrake, SubmarineOutput output) {
 		double headingErr = GeoMath.shortestAngleDelta(pose.heading(), desiredHeading);
 		double rudder = GeoMath.clamp(headingErr / Math.toRadians(28.0), -1.0, 1.0);
 
 		double depthErr = desiredDepth - pose.position().z();
-		double maxPitch = Math.abs(depthErr) > 65.0 ? Math.toRadians(23.0) : Math.toRadians(17.0);
+		double maxPitch = Math.abs(depthErr) > 65.0 ? Math.toRadians(22.0) : Math.toRadians(16.0);
+		// Gentle pitch near surface to stop broaching to z=0.
+		if (depthErr > 0.0 && pose.position().z() > -72.0) {
+			maxPitch = Math.toRadians(9.0);
+		}
 		double targetPitch = GeoMath.clamp(depthErr / 95.0, -maxPitch, maxPitch);
 		double pitchErr = targetPitch - pose.pitch();
 		double sternPlanes = GeoMath.clamp(pitchErr / Math.toRadians(11.0), -1.0, 1.0);
 
 		double throttle;
-		if (!engageClutch) {
+		if (reverseBrake) {
+			throttle = -0.35;
+			engageClutch = true;
+		} else if (!engageClutch) {
 			throttle = 0.0;
 		} else {
 			// Quadratic drag model: steady-state throttle ≈ (v / v_max)^2, with gentle proportional trim.

@@ -102,7 +102,12 @@ final class ContactFusion {
 	private double prevTorpSe = Double.NEGATIVE_INFINITY;
 	private double prevTorpBearing = Double.NaN;
 	private long prevTorpTick = -10_000;
+	private long prevTorpSampleTick = -1;
+	private int passiveTorpStreak;
 	private double prevTorpRange = Double.NaN;
+	private double lastActiveTorpRange = Double.NaN;
+	private double lastActiveTorpBearing = Double.NaN;
+	private long lastActiveTorpTick = -10_000;
 	private long lastHitReportTick = -10_000;
 	private int activeOwnTorpsCount;
 
@@ -139,7 +144,12 @@ final class ContactFusion {
 		prevTorpSe = Double.NEGATIVE_INFINITY;
 		prevTorpBearing = Double.NaN;
 		prevTorpTick = -10_000;
+		prevTorpSampleTick = -1;
+		passiveTorpStreak = 0;
 		prevTorpRange = Double.NaN;
+		lastActiveTorpRange = Double.NaN;
+		lastActiveTorpBearing = Double.NaN;
+		lastActiveTorpTick = -10_000;
 		lastHitReportTick = -10_000;
 		activeOwnTorpsCount = 0;
 	}
@@ -332,34 +342,65 @@ final class ContactFusion {
 
 	private TorpedoThreat evaluateThreat(long tick, SonarContact activeTorp, SonarContact passiveTorp) {
 		if (activeTorp == null && passiveTorp == null) {
+			if (tick - prevTorpTick > 100) {
+				passiveTorpStreak = 0;
+			}
 			return null;
 		}
 		if (activeTorp != null) {
 			double r = activeTorp.range();
 			double se = activeTorp.signalExcess();
-			double dt = Math.max(0.02, (tick - prevTorpTick) / 50.0);
-			double seRate = Double.isFinite(prevTorpSe) && tick - prevTorpTick < 300 ? (se - prevTorpSe) / dt : 0.0;
-			boolean closing = !Double.isNaN(prevTorpRange) && tick - prevTorpTick < 300 && (r < prevTorpRange - 5.0);
-			prevTorpSe = se;
-			prevTorpRange = r;
-			prevTorpBearing = activeTorp.bearing();
+			double seRate = 0.0;
+			boolean closing = r < 2_500.0;
+			if (prevTorpSampleTick >= 0 && tick - prevTorpSampleTick >= 40) {
+				double dt = (tick - prevTorpSampleTick) / 50.0;
+				seRate = (se - prevTorpSe) / dt;
+				if (!Double.isNaN(prevTorpRange)) {
+					closing = (r < prevTorpRange - 3.0) || r < 2_200.0;
+				}
+				prevTorpSe = se;
+				prevTorpRange = r;
+				prevTorpBearing = activeTorp.bearing();
+				prevTorpSampleTick = tick;
+			} else if (prevTorpSampleTick < 0 || tick - prevTorpSampleTick > 250) {
+				prevTorpSe = se;
+				prevTorpRange = r;
+				prevTorpBearing = activeTorp.bearing();
+				prevTorpSampleTick = tick;
+			}
 			prevTorpTick = tick;
+			lastActiveTorpRange = r;
+			lastActiveTorpBearing = activeTorp.bearing();
+			lastActiveTorpTick = tick;
+			passiveTorpStreak++;
 			double depth = Double.isFinite(activeTorp.estimatedDepth()) ? activeTorp.estimatedDepth() : Double.NaN;
-			return new TorpedoThreat(true, activeTorp.bearing(), r, depth, se, seRate, closing || r < 750.0);
+			return new TorpedoThreat(true, activeTorp.bearing(), r, depth, se, seRate, closing);
 		}
 		double se = passiveTorp.signalExcess();
 		double brg = passiveTorp.bearing();
-		double dt = Math.max(0.02, (tick - prevTorpTick) / 50.0);
-		double seRate = Double.isFinite(prevTorpSe) && tick - prevTorpTick < 250 ? (se - prevTorpSe) / dt : 0.0;
-		double brgRate = !Double.isNaN(prevTorpBearing) && tick - prevTorpTick < 250
-				? GeoMath.angleDiffAbs(prevTorpBearing, brg) / dt : 1.0;
-		prevTorpSe = se;
-		prevTorpBearing = brg;
-		prevTorpRange = Double.NaN;
+		double seRate = 0.0;
+		double brgRate = 0.0;
+		if (prevTorpSampleTick >= 0 && tick - prevTorpSampleTick >= 40) {
+			double dt = (tick - prevTorpSampleTick) / 50.0;
+			seRate = (se - prevTorpSe) / dt;
+			brgRate = !Double.isNaN(prevTorpBearing) ? GeoMath.angleDiffAbs(prevTorpBearing, brg) / dt : 0.0;
+			prevTorpSe = se;
+			prevTorpBearing = brg;
+			prevTorpRange = Double.NaN;
+			prevTorpSampleTick = tick;
+		} else if (prevTorpSampleTick < 0 || tick - prevTorpSampleTick > 250) {
+			prevTorpSe = se;
+			prevTorpBearing = brg;
+			prevTorpRange = Double.NaN;
+			prevTorpSampleTick = tick;
+		}
 		prevTorpTick = tick;
-		// CBDR or rising SE strongly indicates incoming homing torpedo.
-		boolean closing = (se > 35.0 && seRate > 0.2) || (se > 48.0) || (se > 22.0 && brgRate < Math.toRadians(2.5));
-		return new TorpedoThreat(false, brg, -1.0, Double.NaN, se, seRate, closing);
+		passiveTorpStreak++;
+		// In 1v1, any non-own torpedo contact persisting >= 10 ticks (0.2s) is an enemy launch!
+		// Don't wait 50+ seconds for SE>48 dB before reacting!
+		boolean isThreat = passiveTorpStreak >= 10 || se >= 28.0 || (se >= 18.0 && seRate > 0.15)
+				|| (se >= 22.0 && brgRate < Math.toRadians(3.0));
+		return new TorpedoThreat(false, brg, -1.0, Double.NaN, se, seRate, isThreat);
 	}
 
 	private void predict(double dt) {
@@ -594,6 +635,28 @@ final class ContactFusion {
 
 	double lastEstimatedSpeed() {
 		return lastEstimatedSpeed;
+	}
+
+	double estimatedTorpedoRange(long tick, TorpedoThreat threat, boolean currentlyTailRunning) {
+		if (threat != null && threat.active) {
+			return threat.range;
+		}
+		if (lastActiveTorpTick >= 0 && !Double.isNaN(lastActiveTorpRange)) {
+			long ageTicks = tick - lastActiveTorpTick;
+			if (ageTicks >= 0 && ageTicks <= 14 * 50) {
+				// Worst-case closing rate: 8 m/s while tail-running at 15 m/s, else 23 m/s.
+				double rate = currentlyTailRunning ? 9.0 : 23.0;
+				return Math.max(0.0, lastActiveTorpRange - rate * (ageTicks / 50.0));
+			}
+		}
+		return -1.0;
+	}
+
+	double lastActiveTorpBearing(long tick) {
+		if (lastActiveTorpTick >= 0 && tick - lastActiveTorpTick <= 14 * 50 && !Double.isNaN(lastActiveTorpBearing)) {
+			return lastActiveTorpBearing;
+		}
+		return Double.NaN;
 	}
 
 	int estimatedEnemyHp() {

@@ -11,7 +11,7 @@ import java.util.List;
 
 /**
  * Clean-room acoustic propagation, thermocline exploitation, terrain occlusion, and
- * all-mode obstacle avoidance helper.
+ * all-mode collision-proof obstacle avoidance helper.
  */
 final class AcousticNav {
 
@@ -23,7 +23,8 @@ final class AcousticNav {
 	private final BattleArea battleArea;
 	private final List<ThermalLayer> thermalLayers;
 	private final double ratedDepth;
-	private final PathPlanner subPlanner;
+	private final PathPlanner deepSubPlanner;
+	private final PathPlanner fallbackSubPlanner;
 	private final PathPlanner torpedoPlanner;
 
 	AcousticNav(TerrainMap terrain, BattleArea battleArea, List<ThermalLayer> thermalLayers, double ratedDepth) {
@@ -31,7 +32,8 @@ final class AcousticNav {
 		this.battleArea = battleArea;
 		this.thermalLayers = thermalLayers != null ? List.copyOf(thermalLayers) : List.of();
 		this.ratedDepth = ratedDepth;
-		this.subPlanner = new PathPlanner(terrain, -80.0, 230.0, 120.0);
+		this.deepSubPlanner = new PathPlanner(terrain, -115.0, 270.0, 120.0);
+		this.fallbackSubPlanner = new PathPlanner(terrain, -78.0, 200.0, 120.0);
 		this.torpedoPlanner = new PathPlanner(terrain, -36.0, 80.0, 120.0);
 	}
 
@@ -77,26 +79,21 @@ final class AcousticNav {
 		return total;
 	}
 
-	/**
-	 * Finds a safe stealth depth that maximizes thermocline shielding against {@code enemyDepthZ}
-	 * while staying deep enough for good cavitation margin and clear of the sea floor.
-	 */
 	double pickStealthDepth(double x, double y, double enemyDepthZ, double floorClearance, int hp, int startingHp) {
-		double floor = localWorstFloor(x, y, 180.0);
+		double floor = localWorstFloor(x, y, 400.0);
 		double shallowBound = MIN_SURFACE_DEPTH;
-		double deepBound = Math.max(maxSafeDepth(hp, startingHp), floor + floorClearance);
+		double deepBound = Math.max(maxSafeDepth(hp, startingHp), floor + floorClearance + 18.0);
 		if (deepBound >= shallowBound) {
-			return GeoMath.clamp(floor + floorClearance, maxSafeDepth(hp, startingHp), -35.0);
+			return GeoMath.clamp(floor + floorClearance, maxSafeDepth(hp, startingHp), -38.0);
 		}
 		if (thermalLayers.isEmpty()) {
-			return deepBound + 0.15 * (shallowBound - deepBound);
+			return deepBound + 0.22 * (shallowBound - deepBound);
 		}
-		double bestZ = deepBound + 10.0;
+		double bestZ = deepBound + 12.0;
 		double bestScore = -1e9;
 		for (double z = deepBound; z <= shallowBound; z += 18.0) {
 			double loss = thermoclineLossDb(z, enemyDepthZ);
-			// Mildly prefer deeper water for higher cavitation speed margin.
-			double score = loss + 0.015 * (-z);
+			double score = loss + 0.014 * (-z);
 			if (score > bestScore) {
 				bestScore = score;
 				bestZ = z;
@@ -105,23 +102,18 @@ final class AcousticNav {
 		return bestZ;
 	}
 
-	/**
-	 * Finds a listening depth on the same side of the strongest thermocline as {@code targetDepthZ}
-	 * to exploit sound ducting (-2 dB per layer), while respecting terrain and safety depth.
-	 */
 	double pickListeningDepth(double x, double y, double targetDepthZ, double floorClearance, int hp, int startingHp) {
-		double floor = localWorstFloor(x, y, 180.0);
+		double floor = localWorstFloor(x, y, 400.0);
 		double shallowBound = MIN_SURFACE_DEPTH;
-		double deepBound = Math.max(maxSafeDepth(hp, startingHp), floor + floorClearance);
+		double deepBound = Math.max(maxSafeDepth(hp, startingHp), floor + floorClearance + 18.0);
 		if (deepBound >= shallowBound) {
-			return GeoMath.clamp(floor + floorClearance, maxSafeDepth(hp, startingHp), -35.0);
+			return GeoMath.clamp(floor + floorClearance, maxSafeDepth(hp, startingHp), -38.0);
 		}
 		double bestZ = GeoMath.clamp(targetDepthZ, deepBound, shallowBound);
 		double bestScore = -1e9;
 		for (double z = deepBound; z <= shallowBound; z += 20.0) {
 			double loss = thermoclineLossDb(z, targetDepthZ);
-			double depthPref = 0.012 * (-z);
-			double score = -loss + depthPref;
+			double score = -loss + 0.012 * (-z);
 			if (score > bestScore) {
 				bestScore = score;
 				bestZ = z;
@@ -130,9 +122,6 @@ final class AcousticNav {
 		return bestZ;
 	}
 
-	/**
-	 * Estimates terrain occlusion dB between two 3D points (coarse step for fast tactical queries).
-	 */
 	double estimateTerrainOcclusionDb(double x1, double y1, double z1, double x2, double y2, double z2, double stepMeters) {
 		double dx = x2 - x1;
 		double dy = y2 - y1;
@@ -173,22 +162,26 @@ final class AcousticNav {
 			if (f > worst) {
 				worst = f;
 			}
+			double fMid = terrain.elevationAt(x + Math.sin(a) * radius * 0.5, y + Math.cos(a) * radius * 0.5);
+			if (fMid > worst) {
+				worst = fMid;
+			}
 		}
 		return worst;
 	}
 
 	List<Vec3> planSubRoute(double sx, double sy, double gx, double gy, double cruiseDepth) {
-		List<Vec3> path = subPlanner.findPath(sx, sy, gx, gy, cruiseDepth, 0.35, 320.0);
-		if (path.isEmpty()) {
-			return List.of(new Vec3(gx, gy, cruiseDepth));
+		List<Vec3> path = deepSubPlanner.findPath(sx, sy, gx, gy, cruiseDepth, 0.35, 320.0);
+		if (!path.isEmpty()) {
+			return path;
 		}
-		return path;
+		path = fallbackSubPlanner.findPath(sx, sy, gx, gy, Math.max(cruiseDepth, -90.0), 0.35, 280.0);
+		if (!path.isEmpty()) {
+			return path;
+		}
+		return List.of(new Vec3(gx, gy, cruiseDepth));
 	}
 
-	/**
-	 * Plans up to {@code maxWaypoints} compact intermediate turn points around islands/ridges
-	 * for inclusion in torpedo missionData.
-	 */
 	List<Vec3> planTorpedoWaypoints(double sx, double sy, double gx, double gy, double cruiseZ, int maxWaypoints) {
 		double clearZ = Math.min(-25.0, cruiseZ);
 		if (estimateTerrainOcclusionDb(sx, sy, clearZ, gx, gy, clearZ, 50.0) < 25.0
@@ -199,7 +192,6 @@ final class AcousticNav {
 		if (raw.size() <= 1) {
 			return List.of();
 		}
-		// Omit the final goal itself (torpedo already has targetX/Y/Z).
 		List<Vec3> intermediates = new ArrayList<>();
 		int usable = raw.size() - 1;
 		if (usable <= maxWaypoints) {
@@ -235,29 +227,73 @@ final class AcousticNav {
 	}
 
 	/**
-	 * Adjusts desired heading smoothly around shallow terrain and battle-area walls in ALL modes.
+	 * Checks steep terrain immediately ahead along the submarine's ACTUAL heading so the hull
+	 * slows down and climbs before a 37.5m bow impacts a steep underwater cliff wall.
+	 * Returns distance to first hazard ({@code floor > currentZ - clearanceMargin}), or {@code Double.POSITIVE_INFINITY}.
 	 */
-	double steerSafeHeading(double x, double y, double currentHeading, double desiredHeading, double currentSpeed,
-			double boundaryMargin, double shallowCeiling) {
-		double lookahead = 480.0 + currentSpeed * 28.0;
+	double cliffDistanceAhead(double x, double y, double currentZ, double actualHeading, double clearanceMargin,
+			double maxReach) {
+		double sinH = Math.sin(actualHeading);
+		double cosH = Math.cos(actualHeading);
+		double perpX = cosH * 28.0;
+		double perpY = -sinH * 28.0;
+		double limit = currentZ - clearanceMargin;
+		for (double d = 20.0; d <= maxReach; d += 25.0) {
+			double px = x + sinH * d;
+			double py = y + cosH * d;
+			double fc = terrain.elevationAt(px, py);
+			double fl = terrain.elevationAt(px - perpX, py - perpY);
+			double fr = terrain.elevationAt(px + perpX, py + perpY);
+			double worst = Math.max(fc, Math.max(fl, fr));
+			if (worst > limit || worst > -26.0) {
+				return d;
+			}
+		}
+		return Double.POSITIVE_INFINITY;
+	}
+
+	/**
+	 * Adjusts desired heading smoothly around underwater walls, steep ridges, and battle-area
+	 * boundaries in ALL modes, stepping finely from 25 m so steep seamounts are never missed.
+	 */
+	double steerSafeHeading(double x, double y, double currentZ, double currentHeading, double desiredHeading,
+			double currentSpeed, double boundaryMargin, double shallowCeiling, boolean strictEngageMode) {
+		double lookahead = 460.0 + currentSpeed * 32.0;
+		double bDistNow = battleArea.distanceToBoundary(x, y);
+		if (bDistNow < 580.0) {
+			// Hard emergency return inside battle area (never forfeit by leaving boundary!).
+			desiredHeading = GeoMath.bearingTo(x, y, 0.0, 0.0);
+		}
 		double targetHdg = applyBoundaryTurn(x, y, desiredHeading, boundaryMargin);
 
-		if (rayClearanceScore(x, y, targetHdg, lookahead, shallowCeiling) <= 0.0
-				&& battleArea.distanceToBoundary(x + Math.sin(targetHdg) * 280.0,
-						y + Math.cos(targetHdg) * 280.0) > 150.0) {
+		double effectiveCeiling = strictEngageMode ? Math.min(-36.0, currentZ - 14.0) : shallowCeiling;
+		double currentClear = rayClearanceScore(x, y, currentZ, targetHdg, lookahead, effectiveCeiling);
+		double boundaryAhead = battleArea.distanceToBoundary(x + Math.sin(targetHdg) * 420.0,
+				y + Math.cos(targetHdg) * 420.0);
+		if (currentClear <= 0.0 && boundaryAhead > 280.0) {
 			return targetHdg;
 		}
 
 		double bestHdg = targetHdg;
 		double bestCost = Double.POSITIVE_INFINITY;
-		double[] offsetsDeg = {0, 18, -18, 36, -36, 56, -56, 78, -78, 102, -102, 130, -130, 160};
+		double[] offsetsDeg = {0, 15, -15, 30, -30, 48, -48, 68, -68, 90, -90, 115, -115, 145, -145, 180};
 		for (double offDeg : offsetsDeg) {
 			double cand = GeoMath.normalizeAngle(targetHdg + Math.toRadians(offDeg));
-			double terrainPenalty = rayClearanceScore(x, y, cand, lookahead, shallowCeiling);
-			double bDist = battleArea.distanceToBoundary(x + Math.sin(cand) * 450.0, y + Math.cos(cand) * 450.0);
-			double wallPenalty = bDist < 220.0 ? (220.0 - bDist) * 18.0 : 0.0;
-			double turnPenalty = GeoMath.angleDiffAbs(targetHdg, cand) * 180.0
-					+ GeoMath.angleDiffAbs(currentHeading, cand) * 45.0;
+			double sinC = Math.sin(cand);
+			double cosC = Math.cos(cand);
+			double bNear = battleArea.distanceToBoundary(x + sinC * 320.0, y + cosC * 320.0);
+			double bFar = battleArea.distanceToBoundary(x + sinC * 720.0, y + cosC * 720.0);
+			double wallPenalty = 0.0;
+			if (bNear < 260.0) {
+				// Strictly dominates terrain penalty so we NEVER exit the battle area!
+				wallPenalty += 1_000_000.0 + (260.0 - bNear) * 2_000.0;
+			}
+			if (bFar < 320.0) {
+				wallPenalty += (320.0 - bFar) * 90.0;
+			}
+			double terrainPenalty = rayClearanceScore(x, y, currentZ, cand, lookahead, effectiveCeiling);
+			double turnPenalty = GeoMath.angleDiffAbs(targetHdg, cand) * 165.0
+					+ GeoMath.angleDiffAbs(currentHeading, cand) * 55.0;
 			double cost = terrainPenalty + wallPenalty + turnPenalty;
 			if (cost < bestCost) {
 				bestCost = cost;
@@ -267,27 +303,34 @@ final class AcousticNav {
 		return bestHdg;
 	}
 
-	private double rayClearanceScore(double x, double y, double heading, double lookahead, double shallowCeiling) {
+	private double rayClearanceScore(double x, double y, double currentZ, double heading, double lookahead,
+			double shallowCeiling) {
 		double sinH = Math.sin(heading);
 		double cosH = Math.cos(heading);
+		double perpX = cosH * 44.0;
+		double perpY = -sinH * 44.0;
 		double penalty = 0.0;
-		for (double d = 80.0; d <= lookahead; d += 80.0) {
+		double cliffCeiling = Math.min(-34.0, currentZ - 22.0);
+
+		double d = 25.0;
+		while (d <= lookahead) {
 			double px = x + sinH * d;
 			double py = y + cosH * d;
-			double floor = terrain.elevationAt(px, py);
-			if (floor > shallowCeiling) {
-				double weight = 1.6 - d / (lookahead * 1.4);
-				penalty += (floor - shallowCeiling + 45.0) * 12.0 * Math.max(0.4, weight);
+			double fc = terrain.elevationAt(px, py);
+			double fl = terrain.elevationAt(px - perpX, py - perpY);
+			double fr = terrain.elevationAt(px + perpX, py + perpY);
+			double worst = Math.max(fc, Math.max(fl, fr));
+
+			double weight = Math.max(0.45, 2.2 - 1.6 * (d / lookahead));
+			if (worst > cliffCeiling) {
+				penalty += (worst - cliffCeiling + 65.0) * 38.0 * weight;
+			} else if (worst > shallowCeiling) {
+				penalty += (worst - shallowCeiling + 20.0) * 10.0 * weight;
 			}
-			// Check slight hull-beam shoulders too.
-			double perpX = cosH * 38.0;
-			double perpY = -sinH * 38.0;
-			double fL = terrain.elevationAt(px - perpX, py - perpY);
-			double fR = terrain.elevationAt(px + perpX, py + perpY);
-			double sideWorst = Math.max(fL, fR);
-			if (sideWorst > shallowCeiling + 6.0) {
-				penalty += (sideWorst - shallowCeiling) * 6.0;
+			if (worst > -30.0) {
+				penalty += 15_000.0 * weight;
 			}
+			d += d < 200.0 ? 30.0 : 55.0;
 		}
 		return penalty;
 	}
@@ -306,30 +349,59 @@ final class AcousticNav {
 		return GeoMath.normalizeAngle(desiredHeading + delta * blend);
 	}
 
-	double safeTargetDepthAhead(double x, double y, double heading, double speed, double desiredDepth,
-			double clearance, int hp, int startingHp) {
-		double worstFloor = terrain.elevationAt(x, y);
-		double sinH = Math.sin(heading);
-		double cosH = Math.cos(heading);
-		double reach = 320.0 + Math.max(0.0, speed) * 26.0;
-		for (double d = 60.0; d <= reach; d += 60.0) {
-			double fx = x + sinH * d;
-			double fy = y + cosH * d;
-			double f = terrain.elevationAt(fx, fy);
+	/**
+	 * Checks terrain floor along BOTH the submarine's actual heading (drift path!) AND desired
+	 * heading starting from 0 m, so climbs begin early enough for a 75 m hull to clear cliffs.
+	 */
+	double safeTargetDepthAhead(double x, double y, double actualHeading, double desiredHeading, double speed,
+			double desiredDepth, double clearance, int hp, int startingHp) {
+		double worstFloor = localWorstFloor(x, y, 58.0);
+		double reach = 380.0 + Math.max(0.0, speed) * 32.0;
+
+		double sinA = Math.sin(actualHeading);
+		double cosA = Math.cos(actualHeading);
+		double perpAX = cosA * 34.0;
+		double perpAY = -sinA * 34.0;
+		double d = 18.0;
+		while (d <= reach) {
+			double px = x + sinA * d;
+			double py = y + cosA * d;
+			double f = Math.max(terrain.elevationAt(px, py),
+					Math.max(terrain.elevationAt(px - perpAX, py - perpAY),
+							terrain.elevationAt(px + perpAX, py + perpAY)));
+			if (f > worstFloor) {
+				worstFloor = f;
+			}
+			d += d < 180.0 ? 30.0 : 55.0;
+		}
+		// Slight ±14° shoulders along current yaw inertia.
+		for (double side : new double[]{-0.24, 0.24}) {
+			double sh = actualHeading + side;
+			double sinS = Math.sin(sh);
+			double cosS = Math.cos(sh);
+			for (double sd = 70.0; sd <= 240.0; sd += 85.0) {
+				double f = terrain.elevationAt(x + sinS * sd, y + cosS * sd);
+				if (f > worstFloor) {
+					worstFloor = f;
+				}
+			}
+		}
+
+		double sinD = Math.sin(desiredHeading);
+		double cosD = Math.cos(desiredHeading);
+		for (double dd = 40.0; dd <= reach * 0.85; dd += 45.0) {
+			double f = terrain.elevationAt(x + sinD * dd, y + cosD * dd);
 			if (f > worstFloor) {
 				worstFloor = f;
 			}
 		}
+
 		double floorLimit = worstFloor + clearance;
-		if (floorLimit > -32.0) {
-			// Emergency shallow crest clearance.
-			return Math.min(-24.0, floorLimit);
+		if (floorLimit > -42.0) {
+			// Cap safely below surface to prevent broaching to z=0 or grounding on beaches.
+			return Math.min(-38.0, Math.max(floorLimit, worstFloor + 20.0));
 		}
 		return clampOperatingDepth(Math.max(desiredDepth, floorLimit), hp, startingHp);
-	}
-
-	boolean isNearBoundary(double x, double y, double threshold) {
-		return battleArea.distanceToBoundary(x, y) < threshold;
 	}
 
 	double boundaryDistance(double x, double y) {
@@ -338,13 +410,5 @@ final class AcousticNav {
 
 	double areaExtent() {
 		return battleArea.extent();
-	}
-
-	boolean insideArea(double x, double y) {
-		return battleArea.contains(x, y);
-	}
-
-	boolean hasThermalLayers() {
-		return !thermalLayers.isEmpty();
 	}
 }

@@ -71,7 +71,6 @@ public final class HeliumTorpedo implements TorpedoController {
 	private double searchAnchorX;
 	private double searchAnchorY;
 	private double searchStartTime;
-	private double lastPingRange = Double.POSITIVE_INFINITY;
 
 	@Override
 	public void onLaunch(TorpedoLaunchContext context) {
@@ -129,7 +128,6 @@ public final class HeliumTorpedo implements TorpedoController {
 			double ey = pos.y() + Math.cos(echo.bearing()) * echo.range();
 			double ez = Double.isFinite(echo.estimatedDepth()) ? echo.estimatedDepth() : tz;
 			updateTargetFromEcho(tick, ex, ey, ez, echo.range());
-			lastPingRange = echo.range();
 			searching = false;
 			searchAnchorX = tx;
 			searchAnchorY = ty;
@@ -164,14 +162,10 @@ public final class HeliumTorpedo implements TorpedoController {
 			lastTickDist = dist3ToTarget;
 		}
 
-		// 3. Delayed active sonar ("silent sprint" during initial outbound transit).
-		if (input.activeSonarCooldownTicks() == 0) {
-			boolean stale = (tick - lastEchoTick) > 200;
-			double silentDist = mission != null ? mission.silentUntilRange : 1800.0;
-			boolean inAcqRange = distToTarget <= silentDist || searching || elapsed > 28.0;
-			if (inAcqRange || (confirmedEnemyEcho && stale)) {
-				output.activeSonarPing();
-			}
+		// 3. Active sonar: start pinging cleanly once clear of parent tube (5s) so evasive turns
+		// are tracked immediately instead of flying blindly toward a stale launch prediction.
+		if (input.activeSonarCooldownTicks() == 0 && elapsed >= 5.0) {
+			output.activeSonarPing();
 		}
 
 		// 4. Advance parent-provided A* waypoints before terminal lock.
