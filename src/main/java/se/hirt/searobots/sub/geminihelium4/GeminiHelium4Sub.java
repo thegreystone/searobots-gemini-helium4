@@ -45,7 +45,7 @@ public final class GeminiHelium4Sub implements SubmarineController {
 	private static final double SALVO_SECOND_FUSE_RADIUS = 13.5;
 	private static final double FINISHER_FUSE_RADIUS = 15.5;
 	private static final double MIN_FIRE_RANGE = 320.0;
-	private static final double MAX_FIRE_RANGE = 3_650.0;
+	private static final double MAX_FIRE_RANGE = 3_950.0;
 	private static final double SALVO_MIN_RANGE = 950.0;
 	private static final double SALVO_MAX_RANGE = 3_400.0;
 	private static final double TERMINAL_JINK_RANGE = 340.0;
@@ -561,8 +561,8 @@ public final class GeminiHelium4Sub implements SubmarineController {
 		if (activeAge > 9.5 && uncertainty > 70.0) {
 			return false;
 		}
-		// Don't stack more than 2 own torpedoes simultaneously unless range is short and enemy alive.
-		if (fusion.activeOwnTorpedoes() >= 2) {
+		// Don't stack >1 torpedo past 3400m (save ammo for close duels), or >2 inside 3400m.
+		if (fusion.activeOwnTorpedoes() >= (dist > SALVO_MAX_RANGE ? 1 : 2)) {
 			return false;
 		}
 		return true;
