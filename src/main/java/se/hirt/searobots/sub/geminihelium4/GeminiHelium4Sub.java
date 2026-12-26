@@ -45,7 +45,7 @@ public final class GeminiHelium4Sub implements SubmarineController {
 	private static final double SALVO_SECOND_FUSE_RADIUS = 13.5;
 	private static final double FINISHER_FUSE_RADIUS = 15.5;
 	private static final double MIN_FIRE_RANGE = 320.0;
-	private static final double MAX_FIRE_RANGE = 3_400.0;
+	private static final double MAX_FIRE_RANGE = 3_650.0;
 	private static final double SALVO_MIN_RANGE = 950.0;
 	private static final double SALVO_MAX_RANGE = 3_400.0;
 	private static final double TERMINAL_JINK_RANGE = 340.0;
