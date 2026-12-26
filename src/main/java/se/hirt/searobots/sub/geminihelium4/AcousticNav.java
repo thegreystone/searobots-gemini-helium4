@@ -95,7 +95,7 @@ final class AcousticNav {
 		double bestScore = -1e9;
 		for (double z = deepBound; z <= shallowBound; z += 18.0) {
 			double loss = thermoclineLossDb(z, enemyDepthZ);
-			double score = loss + 0.014 * (-z);
+			double score = loss + 0.032 * (-z);
 			if (score > bestScore) {
 				bestScore = score;
 				bestZ = z;
@@ -115,7 +115,7 @@ final class AcousticNav {
 		double bestScore = -1e9;
 		for (double z = deepBound; z <= shallowBound; z += 20.0) {
 			double loss = thermoclineLossDb(z, targetDepthZ);
-			double score = -loss + 0.012 * (-z);
+			double score = -loss + 0.028 * (-z);
 			if (score > bestScore) {
 				bestScore = score;
 				bestZ = z;

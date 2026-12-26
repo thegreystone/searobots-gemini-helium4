@@ -33,6 +33,12 @@ final class ContactFusion {
 		double targetVx;
 		double targetVy;
 		boolean active = true;
+		double minPropSe = Double.POSITIVE_INFINITY;
+		double lastPropSe = Double.NaN;
+		long lastPropSeTick = -1;
+		double minPingSe = Double.POSITIVE_INFINITY;
+		double lastPingSe = Double.NaN;
+		long lastPingSeTick = -1;
 
 		OwnTorpedoRecord(long launchTick, double x, double y, double heading, double launchSpeed,
 				double targetX, double targetY, double targetVx, double targetVy) {
@@ -235,12 +241,15 @@ final class ContactFusion {
 			}
 		}
 
-		// Select best active & passive submarine contacts.
+		// Select best active & passive submarine contacts with 1-to-1 own-torpedo matching so an
+		// outgoing own torpedo NEVER masks multiple incoming counter-fire torpedoes!
+		boolean[] ownActiveMatched = new boolean[ownTorpedoes.size()];
+		boolean[] ownPassiveMatched = new boolean[ownTorpedoes.size()];
 		SonarContact bestActiveSub = null;
 		SonarContact bestActiveTorp = null;
 		for (SonarContact c : input.activeSonarReturns()) {
 			if (c.classification() == SonarContact.Classification.TORPEDO) {
-				if (!isLikelyOwnTorpedo(tick, selfPos, c, true)) {
+				if (!matchOwnTorpedo(tick, selfPos, c, true, ownActiveMatched)) {
 					if (bestActiveTorp == null || c.range() < bestActiveTorp.range()) {
 						bestActiveTorp = c;
 					}
@@ -256,7 +265,7 @@ final class ContactFusion {
 		SonarContact bestPassiveTorp = null;
 		for (SonarContact c : input.sonarContacts()) {
 			if (c.classification() == SonarContact.Classification.TORPEDO) {
-				if (!isLikelyOwnTorpedo(tick, selfPos, c, false)) {
+				if (!matchOwnTorpedo(tick, selfPos, c, false, ownPassiveMatched)) {
 					if (bestPassiveTorp == null || c.signalExcess() > bestPassiveTorp.signalExcess()) {
 						bestPassiveTorp = c;
 					}
@@ -351,14 +360,20 @@ final class ContactFusion {
 		activeOwnTorpsCount = Math.max(0, activeOwnTorpsCount - 1);
 	}
 
-	private boolean isLikelyOwnTorpedo(long tick, Vec3 selfPos, SonarContact c, boolean active) {
+	private boolean matchOwnTorpedo(long tick, Vec3 selfPos, SonarContact c, boolean active, boolean[] used) {
 		if (ownTorpedoes.isEmpty()) {
 			return false;
 		}
-		for (OwnTorpedoRecord rec : ownTorpedoes) {
+		int bestIdx = -1;
+		double bestMetric = Double.POSITIVE_INFINITY;
+		for (int i = 0; i < ownTorpedoes.size(); i++) {
+			if (used[i]) {
+				continue;
+			}
+			OwnTorpedoRecord rec = ownTorpedoes.get(i);
 			long age = tick - rec.launchTick;
 			double ageSec = age / 50.0;
-			if (age > 65 * 50) {
+			if (age > 245 * 50) {
 				continue;
 			}
 			double predBrg = GeoMath.bearingTo(selfPos.x(), selfPos.y(), rec.x, rec.y);
@@ -368,21 +383,83 @@ final class ContactFusion {
 				double ex = selfPos.x() + Math.sin(c.bearing()) * c.range();
 				double ey = selfPos.y() + Math.cos(c.bearing()) * c.range();
 				double posErr = GeoMath.dist2(ex, ey, rec.x, rec.y);
-				if (ageSec < 12.0 && posErr < 200.0) {
-					return true;
-				}
 				double dErr = Math.abs(c.range() - predDist);
-				if (bErr < Math.toRadians(22.0) && dErr < Math.max(240.0, ageSec * 10.0)) {
-					return true;
+				if ((ageSec < 12.0 && posErr < 200.0)
+						|| (bErr < Math.toRadians(22.0) && dErr < Math.max(260.0, ageSec * 14.0))) {
+					if (posErr < bestMetric) {
+						bestMetric = posErr;
+						bestIdx = i;
+					}
 				}
-			} else if (age <= 16 * 50) {
-				// Only suppress passive contacts in early flight so counter-fire down the same
-				// bearing line is NEVER masked! Wide angle inside 5s handles bow-offset exit geometry.
-				double tolDeg = ageSec < 5.0 ? 45.0 : 22.0;
-				if (bErr < Math.toRadians(tolDeg) && (ageSec >= 5.0 || prevTorpTick < rec.launchTick - 100)) {
-					return true;
+			} else if (ageSec < 16.0) {
+				// Never let an earlier own-torp contact poison the early-flight window!
+				double tolDeg = ageSec < 6.0 ? 50.0 : 26.0;
+				if (bErr < Math.toRadians(tolDeg) && bErr < bestMetric) {
+					bestMetric = bErr;
+					bestIdx = i;
+				}
+			} else if (bErr < Math.toRadians(22.0)) {
+				// Long-range outgoing own torpedo (16..245s): track prop noise (~10-40 dB) and
+				// active sonar pings (~75-125 dB, isActive()==true) SEPARATELY so our own torpedo's
+				// 220 dB ping NEVER trips the propulsion baseline!
+				double se = c.signalExcess();
+				boolean isPing = c.isActive() || se >= 62.0;
+				boolean notSpiking;
+				if (isPing) {
+					notSpiking = !Double.isFinite(rec.minPingSe)
+							? (rec.lastPingSeTick < 0)
+							: (se <= rec.minPingSe + 5.0);
+					if (notSpiking && rec.lastPingSeTick >= 0 && tick - rec.lastPingSeTick >= 40) {
+						double dt = (tick - rec.lastPingSeTick) / 50.0;
+						if ((se - rec.lastPingSe) / dt > 0.45) {
+							notSpiking = false;
+						}
+					}
+				} else {
+					notSpiking = !Double.isFinite(rec.minPropSe)
+							? (rec.lastPropSeTick < 0)
+							: (se <= rec.minPropSe + 3.0);
+					if (notSpiking && rec.lastPropSeTick >= 0 && tick - rec.lastPropSeTick >= 40) {
+						double dt = (tick - rec.lastPropSeTick) / 50.0;
+						if ((se - rec.lastPropSe) / dt > 0.25) {
+							notSpiking = false;
+						}
+					}
+				}
+				if (notSpiking && bErr < bestMetric) {
+					bestMetric = bErr;
+					bestIdx = i;
 				}
 			}
+		}
+		if (bestIdx >= 0) {
+			used[bestIdx] = true;
+			if (!active) {
+				OwnTorpedoRecord rec = ownTorpedoes.get(bestIdx);
+				double ageSec = (tick - rec.launchTick) / 50.0;
+				double se = c.signalExcess();
+				boolean isPing = c.isActive() || se >= 62.0;
+				if (ageSec >= 8.0) {
+					if (isPing) {
+						if (se < rec.minPingSe) {
+							rec.minPingSe = se;
+						}
+						if (rec.lastPingSeTick < 0 || tick - rec.lastPingSeTick >= 50) {
+							rec.lastPingSe = se;
+							rec.lastPingSeTick = tick;
+						}
+					} else {
+						if (se < rec.minPropSe) {
+							rec.minPropSe = se;
+						}
+						if (rec.lastPropSeTick < 0 || tick - rec.lastPropSeTick >= 50) {
+							rec.lastPropSe = se;
+							rec.lastPropSeTick = tick;
+						}
+					}
+				}
+			}
+			return true;
 		}
 		return false;
 	}

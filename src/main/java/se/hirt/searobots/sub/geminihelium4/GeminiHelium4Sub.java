@@ -328,10 +328,9 @@ public final class GeminiHelium4Sub implements SubmarineController {
 			status = "CLEAR";
 			desiredHeading = postLaunchClearHeading;
 			desiredDepth = nav.pickStealthDepth(pos.x(), pos.y(), fusion.targetZ(), FLOOR_CLEARANCE, hp, config.startingHp());
-			// Quiet non-cavitating escape speed unless an enemy ping just hit us.
+			// Quiet non-cavitating escape speed while our shot runs.
 			double cav = nav.cavitationSpeedAt(pos.z());
-			targetSpeed = (tick - fusion.lastEnemyPingTick() < 8 * 50) ? Math.min(config.maxSubSpeed(), cav + 3.0)
-					: Math.max(5.5, cav - 0.8);
+			targetSpeed = Math.max(4.5, cav - 0.5);
 			// Keep situational picture alive gently while enemy is alive and our shot is finishing.
 			if (fusion.hasTrack() && fusion.secondsSinceActiveFix(tick) > 14.0 && torpsLeft > 0) {
 				maybePing(input, output, TRACK_PING_INTERVAL_TICKS);
@@ -363,8 +362,8 @@ public final class GeminiHelium4Sub implements SubmarineController {
 				desiredHeading = GeoMath.normalizeAngle(leadBearing
 						+ crankSide * Math.toRadians(readySalvoSecond ? 78.0 : CRANK_ANGLE_DEG));
 				desiredDepth = nav.pickListeningDepth(pos.x(), pos.y(), fusion.targetZ(), FLOOR_CLEARANCE, hp, config.startingHp());
-				// Keep moderate speed so torpedo exits fast (speed + 3.0) without loud cavitation.
-				targetSpeed = Math.max(6.0, nav.cavitationSpeedAt(pos.z()) - 0.6);
+				// Keep moderate non-cavitating speed so torpedo exits fast without +15 dB cavitation.
+				targetSpeed = Math.max(4.5, nav.cavitationSpeedAt(pos.z()) - 0.5);
 
 				double alignErr = GeoMath.angleDiffAbs(pose.heading(), leadBearing);
 				if (alignErr <= FIRE_ALIGN_RAD && isLaunchTubeClear(pos, pose.heading(), speed)) {
@@ -377,7 +376,7 @@ public final class GeminiHelium4Sub implements SubmarineController {
 				lastCrankSide = crankSide;
 				desiredHeading = GeoMath.normalizeAngle(leadBearing + crankSide * Math.toRadians(CRANK_ANGLE_DEG));
 				desiredDepth = nav.pickListeningDepth(pos.x(), pos.y(), fusion.targetZ(), FLOOR_CLEARANCE, hp, config.startingHp());
-				targetSpeed = Math.max(5.5, nav.cavitationSpeedAt(pos.z()) - 1.0);
+				targetSpeed = Math.max(4.5, nav.cavitationSpeedAt(pos.z()) - 0.6);
 				if (activeAge >= FIRE_LOCK_PING_INTERVAL_TICKS / 50.0 || unc > MAX_FIRE_UNCERTAINTY) {
 					maybePing(input, output, FIRE_LOCK_PING_INTERVAL_TICKS);
 				}
@@ -389,10 +388,10 @@ public final class GeminiHelium4Sub implements SubmarineController {
 				desiredHeading = GeoMath.bearingTo(pos.x(), pos.y(), wp.x(), wp.y());
 				desiredDepth = wp.z();
 				double cav = nav.cavitationSpeedAt(pos.z());
-				// Close briskly when enemy already hears us / pings us so we enter our optimal range faster.
+				// Stay non-cavitating when stealthily closing, but sprint briskly if far or already pinged!
 				boolean enemyAware = tick - fusion.lastEnemyPingTick() < 25 * 50;
 				targetSpeed = (dist > 4_400.0 || enemyAware) ? Math.min(config.maxSubSpeed(), cav + 3.5)
-						: Math.max(7.2, cav - 0.3);
+						: Math.max(4.5, cav - 0.4);
 				if (activeAge > 14.0) {
 					maybePing(input, output, TRACK_PING_INTERVAL_TICKS);
 				}
@@ -447,7 +446,7 @@ public final class GeminiHelium4Sub implements SubmarineController {
 			} else {
 				double cav = nav.cavitationSpeedAt(pos.z());
 				double quietAge = Math.min(fusion.secondsSinceFix(tick), fusion.secondsSincePassive(tick));
-				targetSpeed = quietAge > 180.0 ? Math.min(9.5, cav + 1.2) : Math.max(6.2, cav - 0.8);
+				targetSpeed = quietAge > 180.0 ? Math.min(10.0, cav + 1.5) : Math.max(4.5, cav - 0.6);
 			}
 			maybePing(input, output, SEARCH_PING_INTERVAL_TICKS);
 		}
