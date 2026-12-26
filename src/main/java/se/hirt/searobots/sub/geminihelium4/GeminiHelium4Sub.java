@@ -45,7 +45,7 @@ public final class GeminiHelium4Sub implements SubmarineController {
 	private static final double SALVO_SECOND_FUSE_RADIUS = 13.5;
 	private static final double FINISHER_FUSE_RADIUS = 15.5;
 	private static final double MIN_FIRE_RANGE = 320.0;
-	private static final double MAX_FIRE_RANGE = 3_950.0;
+	private static final double MAX_FIRE_RANGE = 4_350.0;
 	private static final double SALVO_MIN_RANGE = 950.0;
 	private static final double SALVO_MAX_RANGE = 3_400.0;
 	private static final double TERMINAL_JINK_RANGE = 340.0;
@@ -351,7 +351,7 @@ public final class GeminiHelium4Sub implements SubmarineController {
 
 			boolean inEnvelope = dist >= MIN_FIRE_RANGE && dist <= MAX_FIRE_RANGE;
 			boolean readySalvoSecond = salvoPending > 0 && tick >= salvoNextTick;
-			boolean readyPrimary = canLaunchPrimary(tick, dist, fixAge, activeAge, unc);
+			boolean readyPrimary = canLaunchPrimary(input.self().torpedoesRemaining(), tick, dist, fixAge, activeAge, unc);
 
 			if (readySalvoSecond || readyPrimary) {
 				status = "ENGAGE";
@@ -544,11 +544,16 @@ public final class GeminiHelium4Sub implements SubmarineController {
 				engageClutch, reverseBrake, output);
 	}
 
-	private boolean canLaunchPrimary(long tick, double dist, double fixAge, double activeAge, double uncertainty) {
+	private boolean canLaunchPrimary(int torpsLeft, long tick, double dist, double fixAge, double activeAge,
+			double uncertainty) {
 		if (salvoPending > 0) {
 			return false;
 		}
 		if (dist < MIN_FIRE_RANGE || dist > MAX_FIRE_RANGE) {
+			return false;
+		}
+		// Reserve last 2 torpedoes for higher-probability shots inside 3100m (stops running dry vs kiting foes!).
+		if (torpsLeft <= 2 && dist > 3_100.0) {
 			return false;
 		}
 		if (tick - lastShotTick < MIN_SHOT_SPACING_TICKS) {
