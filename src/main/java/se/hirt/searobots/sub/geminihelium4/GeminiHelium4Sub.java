@@ -403,18 +403,30 @@ public final class GeminiHelium4Sub implements SubmarineController {
 				targetSpeed = nav.cavitationSpeedAt(pos.z()) - 0.5;
 			}
 		} else if (torpsLeft <= 0) {
-			// Out of ammo: maximize stealth & survivability.
+			// Out of ammo: sprint away from armed threats inside engagement reach to maximize survival,
+			// otherwise stay deep & ultra-quiet.
 			status = "DISENGAGE";
 			if (fusion.hasTrack()) {
-				double away = GeoMath.bearingTo(fusion.targetX(), fusion.targetY(), pos.x(), pos.y());
-				desiredHeading = away;
+				double dEnemy = GeoMath.dist2(pos.x(), pos.y(), fusion.targetX(), fusion.targetY());
+				double brgToEnemy = GeoMath.bearingTo(pos.x(), pos.y(), fusion.targetX(), fusion.targetY());
 				desiredDepth = nav.pickStealthDepth(pos.x(), pos.y(), fusion.targetZ(), FLOOR_CLEARANCE, hp, config.startingHp());
+				if (dEnemy < 5_800.0) {
+					desiredHeading = pickTailRunHeading(pos, pose.heading(), pos.z(), brgToEnemy);
+					targetSpeed = config.maxSubSpeed();
+				} else {
+					desiredHeading = GeoMath.normalizeAngle(brgToEnemy + Math.PI);
+					targetSpeed = Math.max(4.5, nav.cavitationSpeedAt(pos.z()) - 2.0);
+				}
+			} else if (!Double.isNaN(fusion.lastPassiveBearing()) && fusion.secondsSincePassive(tick) < 40.0) {
+				desiredHeading = pickTailRunHeading(pos, pose.heading(), pos.z(), fusion.lastPassiveBearing());
+				desiredDepth = nav.pickStealthDepth(pos.x(), pos.y(), -180.0, FLOOR_CLEARANCE, hp, config.startingHp());
+				targetSpeed = config.maxSubSpeed();
 			} else {
 				Vec3 wp = nextPatrolWaypoint(tick, pos, hp, output);
 				desiredHeading = GeoMath.bearingTo(pos.x(), pos.y(), wp.x(), wp.y());
 				desiredDepth = wp.z();
+				targetSpeed = Math.max(4.5, nav.cavitationSpeedAt(pos.z()) - 2.0);
 			}
-			targetSpeed = Math.max(4.5, nav.cavitationSpeedAt(pos.z()) - 2.0);
 		} else if (!Double.isNaN(fusion.lastPassiveBearing()) && fusion.secondsSincePassive(tick) < 35.0) {
 			status = "TRACK";
 			// Angle 28 deg off bearing (subtle TMA leg + clear baffles!) while getting a range-fix ping.
