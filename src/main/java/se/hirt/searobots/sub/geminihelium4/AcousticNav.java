@@ -229,15 +229,15 @@ final class AcousticNav {
 	/**
 	 * Checks steep terrain immediately ahead along the submarine's ACTUAL heading so the hull
 	 * slows down and climbs before a 37.5m bow impacts a steep underwater cliff wall.
-	 * Returns distance to first hazard ({@code floor > currentZ - clearanceMargin}), or {@code Double.POSITIVE_INFINITY}.
+	 * Uses a climbable-slope envelope ({@code currentZ + 0.14*d - clearanceMargin}) so gentle
+	 * undulating seafloors ahead never trigger false emergency braking during EVADE sprints.
 	 */
 	double cliffDistanceAhead(double x, double y, double currentZ, double actualHeading, double clearanceMargin,
 			double maxReach) {
 		double sinH = Math.sin(actualHeading);
 		double cosH = Math.cos(actualHeading);
-		double perpX = cosH * 28.0;
-		double perpY = -sinH * 28.0;
-		double limit = currentZ - clearanceMargin;
+		double perpX = cosH * 30.0;
+		double perpY = -sinH * 30.0;
 		for (double d = 20.0; d <= maxReach; d += 25.0) {
 			double px = x + sinH * d;
 			double py = y + cosH * d;
@@ -245,7 +245,9 @@ final class AcousticNav {
 			double fl = terrain.elevationAt(px - perpX, py - perpY);
 			double fr = terrain.elevationAt(px + perpX, py + perpY);
 			double worst = Math.max(fc, Math.max(fl, fr));
-			if (worst > limit || worst > -26.0) {
+			// Can only climb comfortably up to ~8° (0.14 m/m) while maintaining clearance.
+			double reachableZ = Math.min(-42.0, currentZ + 0.14 * d);
+			if (worst > reachableZ - clearanceMargin || worst > -28.0) {
 				return d;
 			}
 		}
@@ -253,14 +255,52 @@ final class AcousticNav {
 	}
 
 	/**
+	 * Scores how fast and deep a straight escape ray is for tail-running at 15 m/s without braking,
+	 * hitting shoals, or crowding the arena boundary. Higher is better.
+	 */
+	double scoreEscapeRay(double x, double y, double currentZ, double heading, double reach) {
+		double sinH = Math.sin(heading);
+		double cosH = Math.cos(heading);
+		double perpX = cosH * 42.0;
+		double perpY = -sinH * 42.0;
+		double penalty = 0.0;
+		double d = 40.0;
+		while (d <= reach) {
+			double px = x + sinH * d;
+			double py = y + cosH * d;
+			double worst = Math.max(terrain.elevationAt(px, py),
+					Math.max(terrain.elevationAt(px - perpX, py - perpY),
+							terrain.elevationAt(px + perpX, py + perpY)));
+			double reachableZ = Math.min(-52.0, currentZ + 0.14 * d);
+			double weight = Math.max(0.4, 2.0 - 1.2 * (d / reach));
+			if (worst > -40.0) {
+				penalty += 2_500.0 * weight;
+			} else if (worst > reachableZ - 38.0) {
+				penalty += (worst - (reachableZ - 38.0) + 25.0) * 18.0 * weight;
+			} else if (worst > -145.0) {
+				penalty += (worst + 145.0) * 2.5 * weight;
+			}
+			double bDist = battleArea.distanceToBoundary(px, py);
+			if (bDist < 1_000.0) {
+				penalty += (1_000.0 - bDist) * (bDist < 450.0 ? 8.0 : 1.5);
+			}
+			d += d < 350.0 ? 70.0 : 140.0;
+		}
+		return -penalty;
+	}
+
+	/**
 	 * Adjusts desired heading smoothly around underwater walls, steep ridges, and battle-area
-	 * boundaries in ALL modes, stepping finely from 25 m so steep seamounts are never missed.
+	 * boundaries in ALL modes, stepping finely from 20 m so steep seamounts are never missed.
+	 * When {@code avoidThreatBearing} is finite (during EVADE), turning back toward the incoming
+	 * torpedo is penalized so terrain detours never reverse straight into a torpedo.
 	 */
 	double steerSafeHeading(double x, double y, double currentZ, double currentHeading, double desiredHeading,
-			double currentSpeed, double boundaryMargin, double shallowCeiling, boolean strictEngageMode) {
+			double currentSpeed, double boundaryMargin, double shallowCeiling, boolean strictEngageMode,
+			double avoidThreatBearing) {
 		double lookahead = 520.0 + currentSpeed * 38.0;
 		double bDistNow = battleArea.distanceToBoundary(x, y);
-		if (bDistNow < 580.0) {
+		if (bDistNow < 760.0) {
 			// Hard emergency return inside battle area (never forfeit by leaving boundary!).
 			desiredHeading = GeoMath.bearingTo(x, y, 0.0, 0.0);
 		}
@@ -270,7 +310,7 @@ final class AcousticNav {
 		double currentClear = rayClearanceScore(x, y, currentZ, targetHdg, lookahead, effectiveCeiling);
 		double boundaryAhead = battleArea.distanceToBoundary(x + Math.sin(targetHdg) * 420.0,
 				y + Math.cos(targetHdg) * 420.0);
-		if (currentClear <= 0.0 && boundaryAhead > 280.0) {
+		if (currentClear <= 0.0 && boundaryAhead > 340.0) {
 			return targetHdg;
 		}
 
@@ -281,20 +321,28 @@ final class AcousticNav {
 			double cand = GeoMath.normalizeAngle(targetHdg + Math.toRadians(offDeg));
 			double sinC = Math.sin(cand);
 			double cosC = Math.cos(cand);
-			double bNear = battleArea.distanceToBoundary(x + sinC * 320.0, y + cosC * 320.0);
-			double bFar = battleArea.distanceToBoundary(x + sinC * 720.0, y + cosC * 720.0);
+			double bNear = battleArea.distanceToBoundary(x + sinC * 360.0, y + cosC * 360.0);
+			double bFar = battleArea.distanceToBoundary(x + sinC * 760.0, y + cosC * 760.0);
 			double wallPenalty = 0.0;
-			if (bNear < 260.0) {
+			if (bNear < 320.0) {
 				// Strictly dominates terrain penalty so we NEVER exit the battle area!
-				wallPenalty += 1_000_000.0 + (260.0 - bNear) * 2_000.0;
+				wallPenalty += 1_000_000.0 + (320.0 - bNear) * 2_000.0;
 			}
-			if (bFar < 320.0) {
-				wallPenalty += (320.0 - bFar) * 90.0;
+			if (bFar < 380.0) {
+				wallPenalty += (380.0 - bFar) * 90.0;
 			}
 			double terrainPenalty = rayClearanceScore(x, y, currentZ, cand, lookahead, effectiveCeiling);
+			double torpedoPenalty = 0.0;
+			if (Double.isFinite(avoidThreatBearing) && bDistNow >= 760.0) {
+				double threatSep = GeoMath.angleDiffAbs(cand, avoidThreatBearing);
+				if (threatSep < Math.toRadians(95.0)) {
+					double frac = (Math.toRadians(95.0) - threatSep) / Math.toRadians(95.0);
+					torpedoPenalty = 25_000.0 * frac * frac;
+				}
+			}
 			double turnPenalty = GeoMath.angleDiffAbs(targetHdg, cand) * 165.0
 					+ GeoMath.angleDiffAbs(currentHeading, cand) * 55.0;
-			double cost = terrainPenalty + wallPenalty + turnPenalty;
+			double cost = terrainPenalty + wallPenalty + torpedoPenalty + turnPenalty;
 			if (cost < bestCost) {
 				bestCost = cost;
 				bestHdg = cand;
@@ -321,11 +369,14 @@ final class AcousticNav {
 			double fr = terrain.elevationAt(px + perpX, py + perpY);
 			double worst = Math.max(fc, Math.max(fl, fr));
 
+			// Account for climbable slope (~9°, 0.16 m/m) so deep-cruising subs don't U-turn away
+			// from gentle undulating seafloor 200m+ ahead; only steep walls & shoals trigger detours.
+			double slopeCeiling = Math.min(cliffCeiling, currentZ + 0.16 * d - 34.0);
 			double weight = Math.max(0.45, 2.4 - 1.7 * (d / lookahead));
-			if (worst > cliffCeiling) {
-				penalty += (worst - cliffCeiling + 70.0) * 44.0 * weight;
-			} else if (worst > shallowCeiling) {
-				penalty += (worst - shallowCeiling + 20.0) * 12.0 * weight;
+			if (worst > slopeCeiling) {
+				penalty += (worst - slopeCeiling + 70.0) * 44.0 * weight;
+			} else if (worst > shallowCeiling && d < 320.0) {
+				penalty += (worst - shallowCeiling + 20.0) * 6.0 * weight;
 			}
 			if (worst > -52.0) {
 				penalty += 22_000.0 * weight;
