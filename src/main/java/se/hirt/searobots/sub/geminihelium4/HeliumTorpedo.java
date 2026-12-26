@@ -369,11 +369,15 @@ public final class HeliumTorpedo implements TorpedoController {
 
 		// Local multi-ray avoidance around shallow ridges/islands.
 		double clearance = computeClearance(targetDist);
-		double safeZ = safeDepthAlong(pos.x(), pos.y(), pose.heading(), aimZ, clearance, targetDist);
+		double[] safeInfo = safeDepthAlong(pos.x(), pos.y(), pos.z(), pose.heading(), aimZ, clearance, targetDist);
+		double safeZ = safeInfo[0];
+		double obsDist = safeInfo[1];
 		if (terrain != null) {
 			desiredHeading = avoidTerrainHeading(pos.x(), pos.y(), pose.heading(), desiredHeading,
 					Math.min(MIN_SURFACE_DEPTH - 6.0, safeZ + 22.0), targetDist < 300.0 ? 180.0 : 380.0);
-			safeZ = safeDepthAlong(pos.x(), pos.y(), desiredHeading, aimZ, clearance, targetDist);
+			safeInfo = safeDepthAlong(pos.x(), pos.y(), pos.z(), desiredHeading, aimZ, clearance, targetDist);
+			safeZ = safeInfo[0];
+			obsDist = safeInfo[1];
 		}
 
 		// Tight rudder control during terminal intercept without hitting stall unnecessarily.
@@ -382,7 +386,12 @@ public final class HeliumTorpedo implements TorpedoController {
 		double rudder = GeoMath.clamp(hErr / rudderScale, -1.0, 1.0);
 
 		double depthErr = safeZ - pos.z();
-		double desiredPitch = GeoMath.clamp(Math.atan2(depthErr, Math.max(horizDist, terminal ? 45.0 : 85.0)),
+		// When terrain forces a climb above aimZ, divide by distance to the ridge instead of
+		// horizDist to a 4km target (which produced ~2° climbs straight into underwater cliffs!).
+		double pitchDenom = (safeZ > aimZ + 2.0 && obsDist < Double.POSITIVE_INFINITY)
+				? Math.max(40.0, obsDist * 0.70)
+				: Math.max(horizDist, terminal ? 45.0 : 85.0);
+		double desiredPitch = GeoMath.clamp(Math.atan2(depthErr, pitchDenom),
 				-Math.toRadians(34.0), Math.toRadians(34.0));
 		double pErr = desiredPitch - pose.pitch();
 		double sternPlanes = GeoMath.clamp(pErr / Math.toRadians(13.0), -1.0, 1.0);
@@ -404,24 +413,28 @@ public final class HeliumTorpedo implements TorpedoController {
 		return TERMINAL_CLEARANCE + frac * (TRANSIT_CLEARANCE - TERMINAL_CLEARANCE);
 	}
 
-	private double safeDepthAlong(double x, double y, double heading, double desiredZ, double clearance,
-			double targetDist) {
+	private double[] safeDepthAlong(double x, double y, double currentZ, double heading, double desiredZ,
+			double clearance, double targetDist) {
 		if (terrain == null) {
-			return Math.min(desiredZ, MIN_SURFACE_DEPTH);
+			return new double[]{Math.min(desiredZ, MIN_SURFACE_DEPTH), Double.POSITIVE_INFINITY};
 		}
 		// Never climb over a ridge sitting *behind* the target during terminal intercept!
-		double maxCheck = Math.min(260.0, Math.max(40.0, targetDist + 20.0));
+		double maxCheck = Math.min(300.0, Math.max(40.0, targetDist + 20.0));
 		double worst = terrain.elevationAt(x, y);
+		double obsDist = (worst + clearance > currentZ - 2.0) ? 40.0 : Double.POSITIVE_INFINITY;
 		double sinH = Math.sin(heading);
 		double cosH = Math.cos(heading);
-		for (double d = 50.0; d <= maxCheck; d += 50.0) {
+		for (double d = 20.0; d <= maxCheck; d += 25.0) {
 			double f = terrain.elevationAt(x + sinH * d, y + cosH * d);
 			if (f > worst) {
 				worst = f;
 			}
+			if (obsDist == Double.POSITIVE_INFINITY && f + clearance > currentZ - 2.0) {
+				obsDist = d;
+			}
 		}
 		double safeFloor = worst + clearance;
-		return Math.min(Math.max(desiredZ, safeFloor), MIN_SURFACE_DEPTH);
+		return new double[]{Math.min(Math.max(desiredZ, safeFloor), MIN_SURFACE_DEPTH), obsDist};
 	}
 
 	private double avoidTerrainHeading(double x, double y, double currentHeading, double desiredHeading,
