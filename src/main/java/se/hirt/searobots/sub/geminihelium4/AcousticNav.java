@@ -258,7 +258,7 @@ final class AcousticNav {
 	 */
 	double steerSafeHeading(double x, double y, double currentZ, double currentHeading, double desiredHeading,
 			double currentSpeed, double boundaryMargin, double shallowCeiling, boolean strictEngageMode) {
-		double lookahead = 460.0 + currentSpeed * 32.0;
+		double lookahead = 520.0 + currentSpeed * 38.0;
 		double bDistNow = battleArea.distanceToBoundary(x, y);
 		if (bDistNow < 580.0) {
 			// Hard emergency return inside battle area (never forfeit by leaving boundary!).
@@ -310,9 +310,9 @@ final class AcousticNav {
 		double perpX = cosH * 44.0;
 		double perpY = -sinH * 44.0;
 		double penalty = 0.0;
-		double cliffCeiling = Math.min(-34.0, currentZ - 22.0);
+		double cliffCeiling = Math.min(-38.0, currentZ - 32.0);
 
-		double d = 25.0;
+		double d = 20.0;
 		while (d <= lookahead) {
 			double px = x + sinH * d;
 			double py = y + cosH * d;
@@ -321,16 +321,16 @@ final class AcousticNav {
 			double fr = terrain.elevationAt(px + perpX, py + perpY);
 			double worst = Math.max(fc, Math.max(fl, fr));
 
-			double weight = Math.max(0.45, 2.2 - 1.6 * (d / lookahead));
+			double weight = Math.max(0.45, 2.4 - 1.7 * (d / lookahead));
 			if (worst > cliffCeiling) {
-				penalty += (worst - cliffCeiling + 65.0) * 38.0 * weight;
+				penalty += (worst - cliffCeiling + 70.0) * 44.0 * weight;
 			} else if (worst > shallowCeiling) {
-				penalty += (worst - shallowCeiling + 20.0) * 10.0 * weight;
+				penalty += (worst - shallowCeiling + 20.0) * 12.0 * weight;
 			}
-			if (worst > -30.0) {
-				penalty += 15_000.0 * weight;
+			if (worst > -52.0) {
+				penalty += 22_000.0 * weight;
 			}
-			d += d < 200.0 ? 30.0 : 55.0;
+			d += d < 220.0 ? 25.0 : 50.0;
 		}
 		return penalty;
 	}
@@ -355,13 +355,13 @@ final class AcousticNav {
 	 */
 	double safeTargetDepthAhead(double x, double y, double actualHeading, double desiredHeading, double speed,
 			double desiredDepth, double clearance, int hp, int startingHp) {
-		double worstFloor = localWorstFloor(x, y, 58.0);
-		double reach = 380.0 + Math.max(0.0, speed) * 32.0;
+		double worstFloor = localWorstFloor(x, y, 64.0);
+		double reach = 420.0 + Math.max(0.0, speed) * 38.0;
 
 		double sinA = Math.sin(actualHeading);
 		double cosA = Math.cos(actualHeading);
-		double perpAX = cosA * 34.0;
-		double perpAY = -sinA * 34.0;
+		double perpAX = cosA * 44.0;
+		double perpAY = -sinA * 44.0;
 		double d = 18.0;
 		while (d <= reach) {
 			double px = x + sinA * d;

@@ -197,14 +197,10 @@ final class ContactFusion {
 		}
 		activeOwnTorpsCount = aliveOwn;
 
-		// Process explosion events to track hits & mark detonated own torpedoes.
+		// Process explosion events to track hits & mark the matching dead-reckoned own torpedo.
 		for (ExplosionEvent ev : input.explosionEvents()) {
 			if (ev.ownTorpedo()) {
-				// Assume oldest in-flight own torpedo detonated (reasonable 1-2 torp spacing).
-				if (!ownTorpedoes.isEmpty()) {
-					ownTorpedoes.removeFirst();
-					activeOwnTorpsCount = Math.max(0, activeOwnTorpsCount - 1);
-				}
+				removeClosestOwnTorpedo(selfPos, ev);
 				if (ev.submarineHit() && ev.rangeMetres() > 140.0) {
 					confirmedEnemyHits++;
 					estimatedEnemyHp = Math.max(0, estimatedEnemyHp - 750);
@@ -313,6 +309,26 @@ final class ContactFusion {
 
 		// Evaluate most dangerous incoming torpedo threat.
 		return evaluateThreat(tick, bestActiveTorp, bestPassiveTorp);
+	}
+
+	private void removeClosestOwnTorpedo(Vec3 selfPos, ExplosionEvent ev) {
+		if (ownTorpedoes.isEmpty()) {
+			return;
+		}
+		int bestIdx = 0;
+		double bestErr = Double.POSITIVE_INFINITY;
+		double ex = selfPos.x() + Math.sin(ev.bearing()) * ev.rangeMetres();
+		double ey = selfPos.y() + Math.cos(ev.bearing()) * ev.rangeMetres();
+		for (int i = 0; i < ownTorpedoes.size(); i++) {
+			OwnTorpedoRecord r = ownTorpedoes.get(i);
+			double err = GeoMath.dist2(r.x, r.y, ex, ey);
+			if (err < bestErr) {
+				bestErr = err;
+				bestIdx = i;
+			}
+		}
+		ownTorpedoes.remove(bestIdx);
+		activeOwnTorpsCount = Math.max(0, activeOwnTorpsCount - 1);
 	}
 
 	private boolean isLikelyOwnTorpedo(long tick, Vec3 selfPos, SonarContact c, boolean active) {
@@ -643,9 +659,10 @@ final class ContactFusion {
 		}
 		if (lastActiveTorpTick >= 0 && !Double.isNaN(lastActiveTorpRange)) {
 			long ageTicks = tick - lastActiveTorpTick;
-			if (ageTicks >= 0 && ageTicks <= 14 * 50) {
-				// Worst-case closing rate: 8 m/s while tail-running at 15 m/s, else 23 m/s.
-				double rate = currentlyTailRunning ? 9.0 : 23.0;
+			// Must exceed the 15s (750-tick) active sonar cooldown so TAIL_RUN never drops out mid-ping!
+			if (ageTicks >= 0 && ageTicks <= 20 * 50) {
+				// Worst-case closing rate: 8.5 m/s while tail-running at 15 m/s, else 23 m/s.
+				double rate = currentlyTailRunning ? 8.5 : 23.0;
 				return Math.max(0.0, lastActiveTorpRange - rate * (ageTicks / 50.0));
 			}
 		}
@@ -653,7 +670,7 @@ final class ContactFusion {
 	}
 
 	double lastActiveTorpBearing(long tick) {
-		if (lastActiveTorpTick >= 0 && tick - lastActiveTorpTick <= 14 * 50 && !Double.isNaN(lastActiveTorpBearing)) {
+		if (lastActiveTorpTick >= 0 && tick - lastActiveTorpTick <= 20 * 50 && !Double.isNaN(lastActiveTorpBearing)) {
 			return lastActiveTorpBearing;
 		}
 		return Double.NaN;
