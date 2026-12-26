@@ -232,12 +232,13 @@ final class AcousticNav {
 	 * Uses a climbable-slope envelope ({@code currentZ + 0.14*d - clearanceMargin}) so gentle
 	 * undulating seafloors ahead never trigger false emergency braking during EVADE sprints.
 	 */
-	double cliffDistanceAhead(double x, double y, double currentZ, double actualHeading, double clearanceMargin,
-			double maxReach) {
+	double cliffDistanceAhead(double x, double y, double currentZ, double actualHeading, double pitchRad,
+			double clearanceMargin, double maxReach) {
 		double sinH = Math.sin(actualHeading);
 		double cosH = Math.cos(actualHeading);
-		double perpX = cosH * 30.0;
-		double perpY = -sinH * 30.0;
+		double perpX = cosH * 32.0;
+		double perpY = -sinH * 32.0;
+		double diveSlope = pitchRad < -0.02 ? Math.tan(pitchRad) : 0.0;
 		for (double d = 20.0; d <= maxReach; d += 25.0) {
 			double px = x + sinH * d;
 			double py = y + cosH * d;
@@ -245,9 +246,11 @@ final class AcousticNav {
 			double fl = terrain.elevationAt(px - perpX, py - perpY);
 			double fr = terrain.elevationAt(px + perpX, py + perpY);
 			double worst = Math.max(fc, Math.max(fl, fr));
-			// Can only climb comfortably up to ~8° (0.14 m/m) while maintaining clearance.
-			double reachableZ = Math.min(-42.0, currentZ + 0.14 * d);
-			if (worst > reachableZ - clearanceMargin || worst > -28.0) {
+			double projectedZ = diveSlope < 0.0
+					? currentZ + diveSlope * Math.min(d, 180.0)
+					: Math.min(-42.0, currentZ + 0.14 * d);
+			double margin = diveSlope < 0.0 ? Math.max(clearanceMargin, 34.0) : clearanceMargin;
+			if (worst > projectedZ - margin || worst > -28.0) {
 				return d;
 			}
 		}
@@ -295,9 +298,9 @@ final class AcousticNav {
 	 * When {@code avoidThreatBearing} is finite (during EVADE), turning back toward the incoming
 	 * torpedo is penalized so terrain detours never reverse straight into a torpedo.
 	 */
-	double steerSafeHeading(double x, double y, double currentZ, double currentHeading, double desiredHeading,
-			double currentSpeed, double boundaryMargin, double shallowCeiling, boolean strictEngageMode,
-			double avoidThreatBearing) {
+	double steerSafeHeading(double x, double y, double currentZ, double currentHeading, double pitchRad,
+			double desiredHeading, double currentSpeed, double boundaryMargin, double shallowCeiling,
+			boolean strictEngageMode, double avoidThreatBearing) {
 		double lookahead = 520.0 + currentSpeed * 38.0;
 		double bDistNow = battleArea.distanceToBoundary(x, y);
 		if (bDistNow < 760.0) {
@@ -307,7 +310,7 @@ final class AcousticNav {
 		double targetHdg = applyBoundaryTurn(x, y, desiredHeading, boundaryMargin);
 
 		double effectiveCeiling = strictEngageMode ? Math.min(-36.0, currentZ - 14.0) : shallowCeiling;
-		double currentClear = rayClearanceScore(x, y, currentZ, targetHdg, lookahead, effectiveCeiling);
+		double currentClear = rayClearanceScore(x, y, currentZ, pitchRad, targetHdg, lookahead, effectiveCeiling);
 		double boundaryAhead = battleArea.distanceToBoundary(x + Math.sin(targetHdg) * 420.0,
 				y + Math.cos(targetHdg) * 420.0);
 		if (currentClear <= 0.0 && boundaryAhead > 340.0) {
@@ -331,7 +334,7 @@ final class AcousticNav {
 			if (bFar < 380.0) {
 				wallPenalty += (380.0 - bFar) * 90.0;
 			}
-			double terrainPenalty = rayClearanceScore(x, y, currentZ, cand, lookahead, effectiveCeiling);
+			double terrainPenalty = rayClearanceScore(x, y, currentZ, pitchRad, cand, lookahead, effectiveCeiling);
 			double torpedoPenalty = 0.0;
 			if (Double.isFinite(avoidThreatBearing) && bDistNow >= 760.0) {
 				double threatSep = GeoMath.angleDiffAbs(cand, avoidThreatBearing);
@@ -351,13 +354,14 @@ final class AcousticNav {
 		return bestHdg;
 	}
 
-	private double rayClearanceScore(double x, double y, double currentZ, double heading, double lookahead,
-			double shallowCeiling) {
+	private double rayClearanceScore(double x, double y, double currentZ, double pitchRad, double heading,
+			double lookahead, double shallowCeiling) {
 		double sinH = Math.sin(heading);
 		double cosH = Math.cos(heading);
 		double perpX = cosH * 44.0;
 		double perpY = -sinH * 44.0;
 		double penalty = 0.0;
+		double diveDrop = pitchRad < -0.04 ? Math.tan(pitchRad) : 0.0;
 		double cliffCeiling = Math.min(-38.0, currentZ - 32.0);
 
 		double d = 20.0;
@@ -369,9 +373,10 @@ final class AcousticNav {
 			double fr = terrain.elevationAt(px + perpX, py + perpY);
 			double worst = Math.max(fc, Math.max(fl, fr));
 
-			// Account for climbable slope (~9°, 0.16 m/m) so deep-cruising subs don't U-turn away
-			// from gentle undulating seafloor 200m+ ahead; only steep walls & shoals trigger detours.
-			double slopeCeiling = Math.min(cliffCeiling, currentZ + 0.16 * d - 34.0);
+			double projectedZ = diveDrop < 0.0
+					? currentZ + diveDrop * Math.min(d, 160.0)
+					: currentZ + 0.16 * d;
+			double slopeCeiling = Math.min(cliffCeiling, projectedZ - 34.0);
 			double weight = Math.max(0.45, 2.4 - 1.7 * (d / lookahead));
 			if (worst > slopeCeiling) {
 				penalty += (worst - slopeCeiling + 70.0) * 44.0 * weight;

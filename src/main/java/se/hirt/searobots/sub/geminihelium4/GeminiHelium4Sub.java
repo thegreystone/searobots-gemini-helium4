@@ -185,15 +185,18 @@ public final class GeminiHelium4Sub implements SubmarineController {
 			output.publishContactEstimate(fusion.toContactEstimate(tick));
 		}
 
-		// React if we took unexpected damage.
+		// React only to meaningful unexpected damage (skip tiny <30 HP terrain scrapes!).
 		if (hp < lastRecordedHp) {
+			int dmg = lastRecordedHp - hp;
 			lastRecordedHp = hp;
-			if (threat != null) {
-				lastDamageHeading = pickEvadeHeading(pos, pose.heading(), threat.bearing, threat.range, 130.0);
-			} else {
-				lastDamageHeading = GeoMath.normalizeAngle(pose.heading() + GeoMath.HALF_PI);
+			if (dmg >= 30) {
+				if (threat != null) {
+					lastDamageHeading = pickEvadeHeading(pos, pose.heading(), threat.bearing, threat.range, 130.0);
+				} else {
+					lastDamageHeading = GeoMath.normalizeAngle(pose.heading() + GeoMath.HALF_PI);
+				}
+				lastDamageEvadeUntil = tick + 12 * 50;
 			}
-			lastDamageEvadeUntil = tick + 12 * 50;
 		}
 
 		// 2. Refresh sticky threat evasion state (prevents 1-tick active->passive overwrites!).
@@ -230,7 +233,8 @@ public final class GeminiHelium4Sub implements SubmarineController {
 				double ly = fusion.targetY() + fusion.targetVy() * tGo;
 				double lb = GeoMath.bearingTo(pos.x(), pos.y(), lx, ly);
 				if (tick >= salvoNextTick) {
-					if (GeoMath.angleDiffAbs(pose.heading(), lb) <= Math.toRadians(36.0)) {
+					if (GeoMath.angleDiffAbs(pose.heading(), lb) <= Math.toRadians(36.0)
+							&& isLaunchTubeClear(pos, pose.heading(), speed)) {
 						launchTorpedo(input, output, lx, ly, pose, speed, true);
 					} else if (tick - salvoNextTick > 220) {
 						salvoPending = 0;
@@ -261,7 +265,8 @@ public final class GeminiHelium4Sub implements SubmarineController {
 						double lx = fusion.targetX() + fusion.targetVx() * tGo;
 						double ly = fusion.targetY() + fusion.targetVy() * tGo;
 						double lb = GeoMath.bearingTo(pos.x(), pos.y(), lx, ly);
-						if (GeoMath.angleDiffAbs(pose.heading(), lb) <= Math.toRadians(18.0)) {
+						if (GeoMath.angleDiffAbs(pose.heading(), lb) <= Math.toRadians(18.0)
+								&& isLaunchTubeClear(pos, pose.heading(), speed)) {
 							launchTorpedo(input, output, lx, ly, pose, speed, false);
 						}
 					}
@@ -342,10 +347,7 @@ public final class GeminiHelium4Sub implements SubmarineController {
 				targetSpeed = Math.max(6.0, nav.cavitationSpeedAt(pos.z()) - 0.6);
 
 				double alignErr = GeoMath.angleDiffAbs(pose.heading(), leadBearing);
-				double obstacleFloorLimit = Math.min(-30.0, pos.z() + 20.0);
-				if (alignErr <= FIRE_ALIGN_RAD && nav.isSegmentClear(pos.x(), pos.y(),
-						pos.x() + Math.sin(pose.heading()) * 115.0, pos.y() + Math.cos(pose.heading()) * 115.0,
-						obstacleFloorLimit, 35.0)) {
+				if (alignErr <= FIRE_ALIGN_RAD && isLaunchTubeClear(pos, pose.heading(), speed)) {
 					launchTorpedo(input, output, leadX, leadY, pose, speed, readySalvoSecond);
 				}
 			} else if (inEnvelope) {
@@ -433,15 +435,16 @@ public final class GeminiHelium4Sub implements SubmarineController {
 		boolean evading = "EVADE".equals(status);
 		double shallowCeiling = Math.min(-72.0, desiredDepth + 35.0);
 		double avoidBearing = (evading && salvoPending == 0) ? evadeThreatBearing : Double.NaN;
-		desiredHeading = nav.steerSafeHeading(pos.x(), pos.y(), pos.z(), pose.heading(), desiredHeading, speed,
-				BOUNDARY_MARGIN, shallowCeiling, strictEngage, avoidBearing);
+		desiredHeading = nav.steerSafeHeading(pos.x(), pos.y(), pos.z(), pose.heading(), pose.pitch(), desiredHeading,
+				speed, BOUNDARY_MARGIN, shallowCeiling, strictEngage, avoidBearing);
 		desiredDepth = nav.safeTargetDepthAhead(pos.x(), pos.y(), pose.heading(), desiredHeading, speed, desiredDepth,
 				Math.max(FLOOR_CLEARANCE, input.recommendedTerrainClearance()), hp, config.startingHp());
 
-		// Speed governor & emergency brake ONLY for non-climbable steep cliff walls along actual heading!
+		// Speed governor & emergency brake ONLY for non-climbable steep cliff walls or diving into seafloor!
 		double cliffMargin = evading ? 18.0 : 28.0;
 		double cliffReach = evading ? (260.0 + speed * 14.0) : (320.0 + speed * 18.0);
-		double cliffDist = nav.cliffDistanceAhead(pos.x(), pos.y(), pos.z(), pose.heading(), cliffMargin, cliffReach);
+		double cliffDist = nav.cliffDistanceAhead(pos.x(), pos.y(), pos.z(), pose.heading(), pose.pitch(),
+				cliffMargin, cliffReach);
 		boolean reverseBrake = false;
 		if (evading) {
 			if (cliffDist < 135.0) {
@@ -467,12 +470,22 @@ public final class GeminiHelium4Sub implements SubmarineController {
 			targetSpeed = Math.min(targetSpeed, 9.0);
 		}
 
-		// Hard boundary guard: never overshoot the circular battle area while turning at 15 m/s.
+		// Hard boundary guard: never overshoot or creep across the circular battle area wall.
 		double bDistNow = nav.boundaryDistance(pos.x(), pos.y());
-		if (bDistNow < 520.0) {
+		if (bDistNow < 560.0) {
+			double toCenter = GeoMath.bearingTo(pos.x(), pos.y(), 0.0, 0.0);
+			if (bDistNow < 480.0) {
+				desiredHeading = toCenter;
+			}
 			double outwardDot = Math.sin(pose.heading()) * pos.x() + Math.cos(pose.heading()) * pos.y();
 			if (outwardDot > 0.0) {
-				targetSpeed = Math.min(targetSpeed, bDistNow < 300.0 ? 4.5 : 8.5);
+				if (bDistNow < 380.0) {
+					// Hold continuous reverse thrust until actually turned back inward or safely inside!
+					reverseBrake = true;
+					targetSpeed = 0.0;
+				} else {
+					targetSpeed = Math.min(targetSpeed, 6.0);
+				}
 			}
 		}
 
@@ -481,8 +494,13 @@ public final class GeminiHelium4Sub implements SubmarineController {
 			desiredDepth = Math.min(desiredDepth, -62.0);
 		}
 
+		double localFloor = Math.max(nav.floorAt(pos.x(), pos.y()),
+				nav.floorAt(pos.x() + Math.sin(pose.heading()) * 140.0, pos.y() + Math.cos(pose.heading()) * 140.0));
+		double diveHeadroom = pos.z() - localFloor;
+
 		output.setStatus(status);
-		steer(pose, speed, desiredHeading, desiredDepth, targetSpeed, engageClutch, reverseBrake, output);
+		steer(pose, speed, input.self().surgeSpeed(), desiredHeading, desiredDepth, diveHeadroom, targetSpeed,
+				engageClutch, reverseBrake, output);
 	}
 
 	private boolean canLaunchPrimary(long tick, double dist, double fixAge, double activeAge, double uncertainty) {
@@ -559,7 +577,8 @@ public final class GeminiHelium4Sub implements SubmarineController {
 				fusion.targetHeading(), fusion.targetSpeed(), fusion.solutionQuality(tick)));
 		output.launchTorpedo(new TorpedoLaunchCommand(launchHeading, 0.0, DEFAULT_FUSE_RADIUS, mission.encode()));
 
-		fusion.registerOwnLaunch(tick, pos.x(), pos.y(), launchHeading, leadX, leadY);
+		fusion.registerOwnLaunch(tick, pos.x(), pos.y(), launchHeading, speed,
+				fusion.targetX(), fusion.targetY(), fusion.targetVx(), fusion.targetVy());
 		lastShotTick = tick;
 		if (salvoPending == 0) {
 			postLaunchClearHeading = clearHeading;
@@ -717,10 +736,24 @@ public final class GeminiHelium4Sub implements SubmarineController {
 		}
 	}
 
-	private static void steer(Pose pose, double currentSpeed, double desiredHeading, double desiredDepth,
-			double targetSpeed, boolean engageClutch, boolean reverseBrake, SubmarineOutput output) {
+	private boolean isLaunchTubeClear(Vec3 pos, double heading, double speed) {
+		if (speed < 2.8) {
+			return false;
+		}
+		double obstacleFloorLimit = Math.min(-28.0, pos.z() + 20.0);
+		return nav.isSegmentClear(pos.x(), pos.y(),
+				pos.x() + Math.sin(heading) * 145.0, pos.y() + Math.cos(heading) * 145.0,
+				obstacleFloorLimit, 30.0);
+	}
+
+	private static void steer(Pose pose, double currentSpeed, double signedSpeed, double desiredHeading,
+			double desiredDepth, double diveHeadroom, double targetSpeed, boolean engageClutch, boolean reverseBrake,
+			SubmarineOutput output) {
 		double headingErr = GeoMath.shortestAngleDelta(pose.heading(), desiredHeading);
 		double rudder = GeoMath.clamp(headingErr / Math.toRadians(28.0), -1.0, 1.0);
+		if (reverseBrake && signedSpeed < -0.25) {
+			rudder = -rudder;
+		}
 
 		double depthErr = desiredDepth - pose.position().z();
 		double maxPitch = Math.abs(depthErr) > 65.0 ? Math.toRadians(22.0) : Math.toRadians(16.0);
@@ -728,13 +761,23 @@ public final class GeminiHelium4Sub implements SubmarineController {
 		if (depthErr > 0.0 && pose.position().z() > -95.0) {
 			maxPitch = pose.position().z() > -62.0 ? Math.toRadians(5.0) : Math.toRadians(10.0);
 		}
+		// Dive pitch damping when floor headroom is tight so 15 m/s subs never nose-dive into shelves.
+		if (depthErr < 0.0 && diveHeadroom < 190.0) {
+			if (diveHeadroom < 100.0) {
+				maxPitch = Math.toRadians(5.0);
+			} else if (diveHeadroom < 145.0) {
+				maxPitch = Math.toRadians(10.0);
+			} else {
+				maxPitch = Math.toRadians(14.0);
+			}
+		}
 		double targetPitch = GeoMath.clamp(depthErr / 110.0, -maxPitch, maxPitch);
 		double pitchErr = targetPitch - pose.pitch();
 		double sternPlanes = GeoMath.clamp(pitchErr / Math.toRadians(11.0), -1.0, 1.0);
 
 		double throttle;
 		if (reverseBrake) {
-			throttle = -0.70;
+			throttle = -0.85;
 			engageClutch = true;
 		} else if (!engageClutch) {
 			throttle = 0.0;

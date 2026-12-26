@@ -40,7 +40,7 @@ public final class HeliumTorpedo implements TorpedoController {
 	private TerrainMap terrain;
 	private TorpedoMission mission;
 	private long launchTick;
-	private double maxFloorDepthLimit = -360.0;
+	private double maxFloorDepthLimit = -650.0;
 
 	// Filtered target state
 	private boolean hasTarget;
@@ -73,7 +73,8 @@ public final class HeliumTorpedo implements TorpedoController {
 	public void onLaunch(TorpedoLaunchContext context) {
 		this.terrain = context.terrain();
 		if (context.config() != null) {
-			this.maxFloorDepthLimit = context.config().ratedDepth() + 20.0;
+			// Torpedoes can chase deep submarines below rated depth (-400m) down near crush depth!
+			this.maxFloorDepthLimit = context.config().crushDepth() + 45.0;
 		}
 		this.mission = TorpedoMission.decode(context.missionData());
 		if (mission != null) {
@@ -144,9 +145,10 @@ public final class HeliumTorpedo implements TorpedoController {
 			}
 			lastTickDist = dist3ToTarget;
 
-			// If we passed CPA inside blast radius without triggering the small proximity fuse, detonate now!
-			if (minDistSinceLock < CPA_MAX_DETONATE_RANGE && increasingDistTicks >= 3
-					&& dist3ToTarget > minDistSinceLock + 2.5 && isSafeFromParent(pos.x(), pos.y(), elapsed)) {
+			// If we passed CPA inside blast radius without triggering the proximity fuse, detonate now!
+			// Require 5 increasing ticks and +4.5m past CPA so sonar jitter never detonates early!
+			if (minDistSinceLock < CPA_MAX_DETONATE_RANGE && increasingDistTicks >= 5
+					&& dist3ToTarget > minDistSinceLock + 4.5 && isSafeFromParent(pos.x(), pos.y(), elapsed)) {
 				output.detonate();
 				return;
 			}
@@ -357,11 +359,11 @@ public final class HeliumTorpedo implements TorpedoController {
 
 		// Local multi-ray avoidance around shallow ridges/islands.
 		double clearance = computeClearance(targetDist);
-		double safeZ = safeDepthAlong(pos.x(), pos.y(), pose.heading(), aimZ, clearance);
+		double safeZ = safeDepthAlong(pos.x(), pos.y(), pose.heading(), aimZ, clearance, targetDist);
 		if (terrain != null) {
 			desiredHeading = avoidTerrainHeading(pos.x(), pos.y(), pose.heading(), desiredHeading,
 					Math.min(MIN_SURFACE_DEPTH - 6.0, safeZ + 22.0), targetDist < 300.0 ? 180.0 : 380.0);
-			safeZ = safeDepthAlong(pos.x(), pos.y(), desiredHeading, aimZ, clearance);
+			safeZ = safeDepthAlong(pos.x(), pos.y(), desiredHeading, aimZ, clearance, targetDist);
 		}
 
 		// Tight rudder control during terminal intercept without hitting stall unnecessarily.
@@ -392,14 +394,17 @@ public final class HeliumTorpedo implements TorpedoController {
 		return TERMINAL_CLEARANCE + frac * (TRANSIT_CLEARANCE - TERMINAL_CLEARANCE);
 	}
 
-	private double safeDepthAlong(double x, double y, double heading, double desiredZ, double clearance) {
+	private double safeDepthAlong(double x, double y, double heading, double desiredZ, double clearance,
+			double targetDist) {
 		if (terrain == null) {
 			return Math.min(desiredZ, MIN_SURFACE_DEPTH);
 		}
+		// Never climb over a ridge sitting *behind* the target during terminal intercept!
+		double maxCheck = Math.min(260.0, Math.max(40.0, targetDist + 20.0));
 		double worst = terrain.elevationAt(x, y);
 		double sinH = Math.sin(heading);
 		double cosH = Math.cos(heading);
-		for (double d = 50.0; d <= 260.0; d += 50.0) {
+		for (double d = 50.0; d <= maxCheck; d += 50.0) {
 			double f = terrain.elevationAt(x + sinH * d, y + cosH * d);
 			if (f > worst) {
 				worst = f;

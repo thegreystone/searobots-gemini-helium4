@@ -27,26 +27,44 @@ final class ContactFusion {
 		double x;
 		double y;
 		double heading;
+		double speed;
 		double targetX;
 		double targetY;
+		double targetVx;
+		double targetVy;
 		boolean active = true;
 
-		OwnTorpedoRecord(long launchTick, double x, double y, double heading, double targetX, double targetY) {
+		OwnTorpedoRecord(long launchTick, double x, double y, double heading, double launchSpeed,
+				double targetX, double targetY, double targetVx, double targetVy) {
 			this.launchTick = launchTick;
 			this.x = x;
 			this.y = y;
 			this.heading = heading;
+			this.speed = launchSpeed;
 			this.targetX = targetX;
 			this.targetY = targetY;
+			this.targetVx = targetVx;
+			this.targetVy = targetVy;
 		}
 
-		void step(double dt) {
+		void step(long tick, double dt) {
+			double age = (tick - launchTick) / 50.0;
+			targetX += targetVx * dt;
+			targetY += targetVy * dt;
+			// Match engine tube hold (~1s) and launch ramp toward ~22.5 m/s cruise speed.
+			if (age < 1.0) {
+				speed = Math.max(0.0, speed);
+			} else {
+				speed = Math.min(22.5, speed + 5.0 * dt);
+			}
 			double dist = GeoMath.dist2(x, y, targetX, targetY);
-			double desired = dist > 40.0 ? GeoMath.bearingTo(x, y, targetX, targetY) : heading;
-			double delta = GeoMath.shortestAngleDelta(heading, desired);
-			heading = GeoMath.normalizeAngle(heading + GeoMath.clamp(delta, -0.35 * dt, 0.35 * dt));
-			x += Math.sin(heading) * 21.0 * dt;
-			y += Math.cos(heading) * 21.0 * dt;
+			if (age >= 1.2 && dist > 40.0) {
+				double desired = GeoMath.bearingTo(x, y, targetX, targetY);
+				double delta = GeoMath.shortestAngleDelta(heading, desired);
+				heading = GeoMath.normalizeAngle(heading + GeoMath.clamp(delta, -0.42 * dt, 0.42 * dt));
+			}
+			x += Math.sin(heading) * speed * dt;
+			y += Math.cos(heading) * speed * dt;
 		}
 	}
 
@@ -154,8 +172,10 @@ final class ContactFusion {
 		activeOwnTorpsCount = 0;
 	}
 
-	void registerOwnLaunch(long tick, double sx, double sy, double heading, double tx, double ty) {
-		ownTorpedoes.add(new OwnTorpedoRecord(tick, sx, sy, heading, tx, ty));
+	void registerOwnLaunch(long tick, double sx, double sy, double heading, double subSpeed,
+			double tx, double ty, double tvx, double tvy) {
+		double launchSpd = Math.max(3.0, Math.max(0.0, subSpeed) + 3.0);
+		ownTorpedoes.add(new OwnTorpedoRecord(tick, sx, sy, heading, launchSpd, tx, ty, tvx, tvy));
 	}
 
 	int activeOwnTorpedoes() {
@@ -188,7 +208,7 @@ final class ContactFusion {
 		int aliveOwn = 0;
 		for (Iterator<OwnTorpedoRecord> it = ownTorpedoes.iterator(); it.hasNext();) {
 			OwnTorpedoRecord r = it.next();
-			r.step(dt);
+			r.step(tick, dt);
 			if (tick - r.launchTick > 245 * 50 || !r.active) {
 				it.remove();
 			} else {
@@ -337,20 +357,31 @@ final class ContactFusion {
 		}
 		for (OwnTorpedoRecord rec : ownTorpedoes) {
 			long age = tick - rec.launchTick;
-			if (age > 45 * 50) {
-				// After 45s, never blindly dismiss a torpedo bearing straight at us!
+			double ageSec = age / 50.0;
+			if (age > 65 * 50) {
 				continue;
 			}
 			double predBrg = GeoMath.bearingTo(selfPos.x(), selfPos.y(), rec.x, rec.y);
 			double predDist = GeoMath.dist2(selfPos.x(), selfPos.y(), rec.x, rec.y);
 			double bErr = GeoMath.angleDiffAbs(predBrg, c.bearing());
 			if (active && c.range() > 0) {
-				double dErr = Math.abs(c.range() - predDist);
-				if (bErr < Math.toRadians(22.0) && dErr < Math.max(220.0, age * 0.2)) {
+				double ex = selfPos.x() + Math.sin(c.bearing()) * c.range();
+				double ey = selfPos.y() + Math.cos(c.bearing()) * c.range();
+				double posErr = GeoMath.dist2(ex, ey, rec.x, rec.y);
+				if (ageSec < 12.0 && posErr < 200.0) {
 					return true;
 				}
-			} else if (age < 18 * 50 && bErr < Math.toRadians(20.0)) {
-				return true;
+				double dErr = Math.abs(c.range() - predDist);
+				if (bErr < Math.toRadians(22.0) && dErr < Math.max(240.0, ageSec * 10.0)) {
+					return true;
+				}
+			} else if (age <= 16 * 50) {
+				// Only suppress passive contacts in early flight so counter-fire down the same
+				// bearing line is NEVER masked! Wide angle inside 5s handles bow-offset exit geometry.
+				double tolDeg = ageSec < 5.0 ? 45.0 : 22.0;
+				if (bErr < Math.toRadians(tolDeg) && (ageSec >= 5.0 || prevTorpTick < rec.launchTick - 100)) {
+					return true;
+				}
 			}
 		}
 		return false;
@@ -372,7 +403,7 @@ final class ContactFusion {
 				double dt = (tick - prevTorpSampleTick) / 50.0;
 				seRate = (se - prevTorpSe) / dt;
 				if (!Double.isNaN(prevTorpRange)) {
-					closing = (r < prevTorpRange - 3.0) || r < 2_200.0;
+					closing = (r < prevTorpRange - 3.0) || (r < 1_600.0 && r <= prevTorpRange + 4.0);
 				}
 				prevTorpSe = se;
 				prevTorpRange = r;
