@@ -120,7 +120,7 @@ public final class HeliumTorpedo implements TorpedoController {
 		}
 
 		// 1. Fuse active sonar returns with strict parent FFI filtering.
-		SonarContact echo = selectEnemySubmarineEcho(pos, pose.heading(), elapsed, input.activeSonarReturns());
+		SonarContact echo = selectEnemySubmarineEcho(tick, pos, pose.heading(), elapsed, input.activeSonarReturns());
 		if (echo != null && echo.range() > 0.0) {
 			double ex = pos.x() + Math.sin(echo.bearing()) * echo.range();
 			double ey = pos.y() + Math.cos(echo.bearing()) * echo.range();
@@ -161,8 +161,8 @@ public final class HeliumTorpedo implements TorpedoController {
 			lastTickDist = dist3ToTarget;
 		}
 
-		// 3. Active sonar: start pinging cleanly once clear of parent tube (5s) so evasive turns
-		// are tracked immediately instead of flying blindly toward a stale launch prediction.
+		// 3. Continuous active sonar once clear of parent tube (5s): 22.5 m/s torpedoes are already
+		// passively audible, so continuous active pings maximize lock quality and avoid own-goals.
 		if (input.activeSonarCooldownTicks() == 0 && elapsed >= 5.0) {
 			output.activeSonarPing();
 		}
@@ -226,7 +226,7 @@ public final class HeliumTorpedo implements TorpedoController {
 		output.publishTarget(ix, iy, iz);
 	}
 
-	private SonarContact selectEnemySubmarineEcho(Vec3 pos, double heading, double elapsed,
+	private SonarContact selectEnemySubmarineEcho(long tick, Vec3 pos, double heading, double elapsed,
 			List<SonarContact> activeReturns) {
 		SonarContact best = null;
 		double bestScore = -1e12;
@@ -263,8 +263,18 @@ public final class HeliumTorpedo implements TorpedoController {
 					}
 				}
 				// 3) Ambiguity check: if clearly closer to parent than predicted enemy, skip.
-				if (distToParent < distToPred * 0.65 && distToParent < 1_400.0) {
+				if ((distToParent < distToPred * 0.65 && distToParent < 1_400.0)
+						|| (elapsed > 35.0 && distToParent < distToPred * 0.45 && distToParent < 2_600.0)) {
 					continue;
+				}
+				// 4) Late-flight FFI guard: after losing a confirmed echo, never jump far across
+				//    the map toward a fleeing parent submarine (prevents own-goals like sonnet-g04!).
+				if (confirmedEnemyEcho && tick - lastEchoTick > 300) {
+					double lostSec = (tick - lastEchoTick) / 50.0;
+					double maxJump = Math.max(950.0, lostSec * 16.5);
+					if (distToPred > maxJump && distToParent < 2_200.0) {
+						continue;
+					}
 				}
 			}
 

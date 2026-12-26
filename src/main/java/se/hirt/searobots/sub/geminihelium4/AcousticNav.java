@@ -25,6 +25,7 @@ final class AcousticNav {
 	private final double ratedDepth;
 	private final PathPlanner deepSubPlanner;
 	private final PathPlanner fallbackSubPlanner;
+	private final PathPlanner shallowSubPlanner;
 	private final PathPlanner torpedoPlanner;
 
 	AcousticNav(TerrainMap terrain, BattleArea battleArea, List<ThermalLayer> thermalLayers, double ratedDepth) {
@@ -34,6 +35,7 @@ final class AcousticNav {
 		this.ratedDepth = ratedDepth;
 		this.deepSubPlanner = new PathPlanner(terrain, -115.0, 270.0, 120.0);
 		this.fallbackSubPlanner = new PathPlanner(terrain, -78.0, 200.0, 120.0);
+		this.shallowSubPlanner = new PathPlanner(terrain, -50.0, 140.0, 120.0);
 		this.torpedoPlanner = new PathPlanner(terrain, -36.0, 80.0, 120.0);
 	}
 
@@ -176,6 +178,10 @@ final class AcousticNav {
 			return path;
 		}
 		path = fallbackSubPlanner.findPath(sx, sy, gx, gy, Math.max(cruiseDepth, -90.0), 0.35, 280.0);
+		if (!path.isEmpty()) {
+			return path;
+		}
+		path = shallowSubPlanner.findPath(sx, sy, gx, gy, Math.max(cruiseDepth, -56.0), 0.35, 240.0);
 		if (!path.isEmpty()) {
 			return path;
 		}

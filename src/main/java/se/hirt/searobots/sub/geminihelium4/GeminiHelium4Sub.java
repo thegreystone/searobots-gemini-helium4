@@ -42,6 +42,8 @@ public final class GeminiHelium4Sub implements SubmarineController {
 	// ── Tactical & Tuning Constants (iterated empirically) ───────────
 
 	private static final double DEFAULT_FUSE_RADIUS = 5.0;
+	private static final double SALVO_SECOND_FUSE_RADIUS = 13.5;
+	private static final double FINISHER_FUSE_RADIUS = 15.5;
 	private static final double MIN_FIRE_RANGE = 320.0;
 	private static final double MAX_FIRE_RANGE = 3_400.0;
 	private static final double SALVO_MIN_RANGE = 950.0;
@@ -104,6 +106,11 @@ public final class GeminiHelium4Sub implements SubmarineController {
 	private double lastDamageHeading;
 	private long lastDamageEvadeUntil = -1;
 
+	private double stuckAnchorX;
+	private double stuckAnchorY;
+	private long stuckAnchorTick;
+	private long shallowEscapeUntilTick = -1;
+
 	public GeminiHelium4Sub() {
 	}
 
@@ -156,6 +163,10 @@ public final class GeminiHelium4Sub implements SubmarineController {
 
 		this.lastRecordedHp = config.startingHp();
 		this.lastDamageEvadeUntil = -1;
+		this.stuckAnchorX = 0.0;
+		this.stuckAnchorY = 0.0;
+		this.stuckAnchorTick = -1;
+		this.shallowEscapeUntilTick = -1;
 	}
 
 	@Override
@@ -243,7 +254,7 @@ public final class GeminiHelium4Sub implements SubmarineController {
 						salvoPending = 0;
 					} else {
 						holdingForSalvo = true;
-						evadeHeading = lb;
+						evadeHeading = GeoMath.normalizeAngle(lb + lastCrankSide * Math.toRadians(80.0));
 					}
 				} else if (salvoNextTick - tick <= SALVO_SECOND_DELAY_TICKS) {
 					holdingForSalvo = true;
@@ -441,10 +452,30 @@ public final class GeminiHelium4Sub implements SubmarineController {
 			maybePing(input, output, SEARCH_PING_INTERVAL_TICKS);
 		}
 
+		// Stuck-pocket detector: never orbit a 900m shallow basin for 90+ minutes!
+		if ("SEARCH".equals(status) || "CLOSE".equals(status)) {
+			if (stuckAnchorTick < 0 || GeoMath.dist2(pos.x(), pos.y(), stuckAnchorX, stuckAnchorY) > 900.0) {
+				stuckAnchorX = pos.x();
+				stuckAnchorY = pos.y();
+				stuckAnchorTick = tick;
+			} else if (tick - stuckAnchorTick > 210 * 50) {
+				route = List.of();
+				routeIndex = 0;
+				routeGoal = null;
+				patrolIndex++;
+				shallowEscapeUntilTick = tick + 120 * 50;
+				stuckAnchorTick = tick;
+			}
+		} else {
+			stuckAnchorTick = -1;
+		}
+
 		// 4. All-mode terrain & battle-area safety overrides (check BOTH desired & actual headings!).
 		boolean strictEngage = "ENGAGE".equals(status);
 		boolean evading = "EVADE".equals(status);
-		double shallowCeiling = Math.min(-72.0, desiredDepth + 35.0);
+		double shallowCeiling = tick < shallowEscapeUntilTick
+				? Math.min(-48.0, desiredDepth + 45.0)
+				: Math.min(-72.0, desiredDepth + 35.0);
 		double avoidBearing = (evading && salvoPending == 0) ? evadeThreatBearing : Double.NaN;
 		desiredHeading = nav.steerSafeHeading(pos.x(), pos.y(), pos.z(), pose.heading(), pose.pitch(), desiredHeading,
 				speed, BOUNDARY_MARGIN, shallowCeiling, strictEngage, avoidBearing);
@@ -578,17 +609,28 @@ public final class GeminiHelium4Sub implements SubmarineController {
 			compact.add(new double[]{w.x(), w.y()});
 		}
 
+		// Mixed proximity fuses: 5.0m #1 delivers 972 dmg (leaves 28 HP!), 13.5m #2 gives 2.7x
+		// easier catch radius (639 dmg) to finish or catch dodgers, and 15.5m finishes <=550 HP foes.
+		double fuseRadius;
+		if (fusion.estimatedEnemyHp() <= 550) {
+			fuseRadius = FINISHER_FUSE_RADIUS;
+		} else if (isSalvoSecond) {
+			fuseRadius = SALVO_SECOND_FUSE_RADIUS;
+		} else {
+			fuseRadius = DEFAULT_FUSE_RADIUS;
+		}
+
 		double svx = Math.sin(pose.heading()) * speed;
 		double svy = Math.cos(pose.heading()) * speed;
 		TorpedoMission mission = new TorpedoMission(
 				fusion.targetX(), fusion.targetY(), targetZ, fusion.targetVx(), fusion.targetVy(),
 				pos.x(), pos.y(), pos.z(), svx, svy,
 				clearHeading, evadeSpeed, tick,
-				silentUntil, DEFAULT_FUSE_RADIUS, lateralBias, compact);
+				silentUntil, fuseRadius, lateralBias, compact);
 
 		output.publishFiringSolution(new FiringSolution(fusion.targetX(), fusion.targetY(),
 				fusion.targetHeading(), fusion.targetSpeed(), fusion.solutionQuality(tick)));
-		output.launchTorpedo(new TorpedoLaunchCommand(launchHeading, 0.0, DEFAULT_FUSE_RADIUS, mission.encode()));
+		output.launchTorpedo(new TorpedoLaunchCommand(launchHeading, 0.0, fuseRadius, mission.encode()));
 
 		fusion.registerOwnLaunch(tick, pos.x(), pos.y(), launchHeading, speed,
 				fusion.targetX(), fusion.targetY(), fusion.targetVx(), fusion.targetVy());
