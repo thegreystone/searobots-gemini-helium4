@@ -242,9 +242,11 @@ final class ContactFusion {
 		}
 
 		// Select best active & passive submarine contacts with 1-to-1 own-torpedo matching so an
-		// outgoing own torpedo NEVER masks multiple incoming counter-fire torpedoes!
+		// outgoing own torpedo NEVER masks multiple incoming counter-fire torpedoes, while separate
+		// prop/ping slots let a single own torpedo emit BOTH propulsion noise and an active ping!
 		boolean[] ownActiveMatched = new boolean[ownTorpedoes.size()];
-		boolean[] ownPassiveMatched = new boolean[ownTorpedoes.size()];
+		boolean[] ownPropMatched = new boolean[ownTorpedoes.size()];
+		boolean[] ownPingMatched = new boolean[ownTorpedoes.size()];
 		SonarContact bestActiveSub = null;
 		SonarContact bestActiveTorp = null;
 		for (SonarContact c : input.activeSonarReturns()) {
@@ -265,7 +267,8 @@ final class ContactFusion {
 		SonarContact bestPassiveTorp = null;
 		for (SonarContact c : input.sonarContacts()) {
 			if (c.classification() == SonarContact.Classification.TORPEDO) {
-				if (!matchOwnTorpedo(tick, selfPos, c, false, ownPassiveMatched)) {
+				boolean isPing = c.isActive() || c.signalExcess() >= 62.0;
+				if (!matchOwnTorpedo(tick, selfPos, c, false, isPing ? ownPingMatched : ownPropMatched)) {
 					if (bestPassiveTorp == null || c.signalExcess() > bestPassiveTorp.signalExcess()) {
 						bestPassiveTorp = c;
 					}
@@ -398,7 +401,7 @@ final class ContactFusion {
 					bestMetric = bErr;
 					bestIdx = i;
 				}
-			} else if (bErr < Math.toRadians(22.0)) {
+			} else if (bErr < Math.toRadians(26.0)) {
 				// Long-range outgoing own torpedo (16..245s): track prop noise (~10-40 dB) and
 				// active sonar pings (~75-125 dB, isActive()==true) SEPARATELY so our own torpedo's
 				// 220 dB ping NEVER trips the propulsion baseline!
@@ -408,20 +411,20 @@ final class ContactFusion {
 				if (isPing) {
 					notSpiking = !Double.isFinite(rec.minPingSe)
 							? (rec.lastPingSeTick < 0)
-							: (se <= rec.minPingSe + 5.0);
+							: (se <= rec.minPingSe + 8.0);
 					if (notSpiking && rec.lastPingSeTick >= 0 && tick - rec.lastPingSeTick >= 40) {
 						double dt = (tick - rec.lastPingSeTick) / 50.0;
-						if ((se - rec.lastPingSe) / dt > 0.45) {
+						if ((se - rec.lastPingSe) / dt > 0.80) {
 							notSpiking = false;
 						}
 					}
 				} else {
 					notSpiking = !Double.isFinite(rec.minPropSe)
 							? (rec.lastPropSeTick < 0)
-							: (se <= rec.minPropSe + 3.0);
+							: (se <= rec.minPropSe + 3.5);
 					if (notSpiking && rec.lastPropSeTick >= 0 && tick - rec.lastPropSeTick >= 40) {
 						double dt = (tick - rec.lastPropSeTick) / 50.0;
-						if ((se - rec.lastPropSe) / dt > 0.25) {
+						if ((se - rec.lastPropSe) / dt > 0.30) {
 							notSpiking = false;
 						}
 					}
