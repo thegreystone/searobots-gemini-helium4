@@ -40,7 +40,7 @@ public final class HeliumTorpedo implements TorpedoController {
 	private TerrainMap terrain;
 	private TorpedoMission mission;
 	private long launchTick;
-	private double maxFloorDepthLimit = -360.0;
+	private double maxFloorDepthLimit = -650.0;
 
 	// Filtered target state
 	private boolean hasTarget;
@@ -52,10 +52,7 @@ public final class HeliumTorpedo implements TorpedoController {
 	private double tvy;
 	private double tvz;
 	private long lastEchoTick = -10_000;
-	private long prevEchoTick = -10_000;
-	private double prevEchoX;
-	private double prevEchoY;
-	private double prevEchoZ;
+	private boolean initializedFromEcho;
 
 	// Waypoints from parent
 	private List<double[]> waypoints = List.of();
@@ -76,7 +73,8 @@ public final class HeliumTorpedo implements TorpedoController {
 	public void onLaunch(TorpedoLaunchContext context) {
 		this.terrain = context.terrain();
 		if (context.config() != null) {
-			this.maxFloorDepthLimit = context.config().ratedDepth() + 20.0;
+			// Torpedoes can chase deep submarines below rated depth (-400m) down near crush depth!
+			this.maxFloorDepthLimit = context.config().crushDepth() + 45.0;
 		}
 		this.mission = TorpedoMission.decode(context.missionData());
 		if (mission != null) {
@@ -122,7 +120,7 @@ public final class HeliumTorpedo implements TorpedoController {
 		}
 
 		// 1. Fuse active sonar returns with strict parent FFI filtering.
-		SonarContact echo = selectEnemySubmarineEcho(pos, pose.heading(), elapsed, input.activeSonarReturns());
+		SonarContact echo = selectEnemySubmarineEcho(tick, pos, pose.heading(), elapsed, input.activeSonarReturns());
 		if (echo != null && echo.range() > 0.0) {
 			double ex = pos.x() + Math.sin(echo.bearing()) * echo.range();
 			double ey = pos.y() + Math.cos(echo.bearing()) * echo.range();
@@ -147,9 +145,10 @@ public final class HeliumTorpedo implements TorpedoController {
 			}
 			lastTickDist = dist3ToTarget;
 
-			// If we passed CPA inside blast radius without triggering the small proximity fuse, detonate now!
-			if (minDistSinceLock < CPA_MAX_DETONATE_RANGE && increasingDistTicks >= 3
-					&& dist3ToTarget > minDistSinceLock + 2.5 && isSafeFromParent(pos.x(), pos.y(), elapsed)) {
+			// If we passed CPA inside blast radius without triggering the proximity fuse, detonate now!
+			// Require 5 increasing ticks and +4.5m past CPA so sonar jitter never detonates early!
+			if (minDistSinceLock < CPA_MAX_DETONATE_RANGE && increasingDistTicks >= 5
+					&& dist3ToTarget > minDistSinceLock + 4.5 && isSafeFromParent(pos.x(), pos.y(), elapsed)) {
 				output.detonate();
 				return;
 			}
@@ -162,8 +161,8 @@ public final class HeliumTorpedo implements TorpedoController {
 			lastTickDist = dist3ToTarget;
 		}
 
-		// 3. Active sonar: start pinging cleanly once clear of parent tube (5s) so evasive turns
-		// are tracked immediately instead of flying blindly toward a stale launch prediction.
+		// 3. Continuous active sonar once clear of parent tube (5s): 22.5 m/s torpedoes are already
+		// passively audible, so continuous active pings maximize lock quality and avoid own-goals.
 		if (input.activeSonarCooldownTicks() == 0 && elapsed >= 5.0) {
 			output.activeSonarPing();
 		}
@@ -227,13 +226,13 @@ public final class HeliumTorpedo implements TorpedoController {
 		output.publishTarget(ix, iy, iz);
 	}
 
-	private SonarContact selectEnemySubmarineEcho(Vec3 pos, double heading, double elapsed,
+	private SonarContact selectEnemySubmarineEcho(long tick, Vec3 pos, double heading, double elapsed,
 			List<SonarContact> activeReturns) {
 		SonarContact best = null;
 		double bestScore = -1e12;
 
 		double[] parent = mission != null ? mission.predictParentPosition(elapsed) : null;
-		double parentExcl = mission != null ? Math.min(580.0, 220.0 + 7.5 * elapsed) : 0.0;
+		double parentExcl = mission != null ? Math.min(720.0, 260.0 + 8.5 * elapsed) : 0.0;
 
 		for (SonarContact c : activeReturns) {
 			if (!TorpedoMission.isSubmarineCandidate(c) || c.range() <= 5.0) {
@@ -245,27 +244,37 @@ public final class HeliumTorpedo implements TorpedoController {
 			double distToParent = parent != null ? GeoMath.dist2(ex, ey, parent[0], parent[1]) : 99_999.0;
 			double distToPred = GeoMath.dist2(ex, ey, tx, ty);
 
-			// Hard FFI rejection against parent submarine!
+			// Hard FFI rejection against parent submarine (active throughout ENTIRE torpedo life!).
 			if (parent != null) {
 				// 1) Never lock onto an echo inside the parent's expanding safety bubble unless it is
 				//    overwhelmingly closer to a recently confirmed enemy echo than to parent.
 				if (distToParent < parentExcl) {
-					if (!confirmedEnemyEcho || distToPred > distToParent * 0.45) {
+					if (!confirmedEnemyEcho || distToPred > distToParent * 0.40 || distToParent < 280.0) {
 						continue;
 					}
 				}
 				// 2) Early-flight rear-hemisphere lockout: don't turn back toward launcher.
-				if (elapsed < 16.0) {
+				if (elapsed < 18.0) {
 					double brgToLaunch = GeoMath.bearingTo(pos.x(), pos.y(), mission.parentX, mission.parentY);
 					double distToLaunch = GeoMath.dist2(ex, ey, mission.parentX, mission.parentY);
-					if (distToLaunch < 260.0 || (GeoMath.angleDiffAbs(heading, c.bearing()) > Math.toRadians(105.0)
-							&& GeoMath.angleDiffAbs(brgToLaunch, c.bearing()) < Math.toRadians(35.0))) {
+					if (distToLaunch < 320.0 || (GeoMath.angleDiffAbs(heading, c.bearing()) > Math.toRadians(100.0)
+							&& GeoMath.angleDiffAbs(brgToLaunch, c.bearing()) < Math.toRadians(40.0))) {
 						continue;
 					}
 				}
 				// 3) Ambiguity check: if clearly closer to parent than predicted enemy, skip.
-				if (elapsed < 45.0 && distToParent < distToPred * 0.65 && distToParent < 1200.0) {
+				if ((distToParent < distToPred * 0.65 && distToParent < 1_400.0)
+						|| (elapsed > 35.0 && distToParent < distToPred * 0.45 && distToParent < 2_600.0)) {
 					continue;
+				}
+				// 4) Late-flight FFI guard: after losing a confirmed echo, never jump far across
+				//    the map toward a fleeing parent submarine (prevents own-goals like sonnet-g04!).
+				if (confirmedEnemyEcho && tick - lastEchoTick > 300) {
+					double lostSec = (tick - lastEchoTick) / 50.0;
+					double maxJump = Math.max(950.0, lostSec * 16.5);
+					if (distToPred > maxJump && distToParent < 2_200.0) {
+						continue;
+					}
 				}
 			}
 
@@ -284,7 +293,7 @@ public final class HeliumTorpedo implements TorpedoController {
 			return true;
 		}
 		double[] parent = mission.predictParentPosition(elapsed);
-		return GeoMath.dist2(x, y, parent[0], parent[1]) > Math.max(150.0, 120.0 + 4.0 * Math.min(elapsed, 40.0));
+		return GeoMath.dist2(x, y, parent[0], parent[1]) > Math.max(200.0, 140.0 + 4.0 * Math.min(elapsed, 60.0));
 	}
 
 	private void updateTargetFromEcho(long tick, double ex, double ey, double ez, double range) {
@@ -292,59 +301,49 @@ public final class HeliumTorpedo implements TorpedoController {
 			tx = ex;
 			ty = ey;
 			tz = ez;
-			// Blend existing mission velocity softly until second echo arrives.
-			if (!confirmedEnemyEcho && mission != null) {
+			// Preserve mission velocity softly until subsequent echoes refine it.
+			if (!initializedFromEcho && mission != null) {
 				tvx = mission.targetVx;
 				tvy = mission.targetVy;
 			} else {
-				tvx *= 0.5;
-				tvy *= 0.5;
+				tvx *= 0.6;
+				tvy *= 0.6;
 			}
 			tvz = 0.0;
-			prevEchoTick = tick;
-			prevEchoX = ex;
-			prevEchoY = ey;
-			prevEchoZ = ez;
 			lastEchoTick = tick;
 			confirmedEnemyEcho = true;
+			initializedFromEcho = true;
 			minDistSinceLock = Double.POSITIVE_INFINITY;
 			increasingDistTicks = 0;
 			return;
 		}
 
-		double dt = Math.max(0.2, (tick - prevEchoTick) / 50.0);
-		double measVx = (ex - prevEchoX) / dt;
-		double measVy = (ey - prevEchoY) / dt;
-		double measVz = (ez - prevEchoZ) / dt;
-		double mSpd = Math.hypot(measVx, measVy);
-		if (mSpd > MAX_TRACKED_SUB_SPEED) {
-			double scale = MAX_TRACKED_SUB_SPEED / mSpd;
-			measVx *= scale;
-			measVy *= scale;
+		double dt = (tick - lastEchoTick) / 50.0;
+		if (dt < 0.2) {
+			return;
 		}
-		measVz = GeoMath.clamp(measVz, -4.0, 4.0);
+		// True alpha-beta filter on innovation (avoids amplifying 2% range noise by raw differencing!).
+		double resX = ex - tx;
+		double resY = ey - ty;
+		double resZ = ez - tz;
 
-		// At close range active ping noise (2% of range) is tiny, so trust fresh position strongly.
-		double alpha = range < 400.0 ? 0.80 : (range < 1000.0 ? 0.65 : 0.48);
-		double beta = range < 500.0 ? 0.45 : 0.28;
+		double alpha = range < 400.0 ? 0.72 : (range < 1_000.0 ? 0.56 : 0.36);
+		double beta = range < 400.0 ? 0.28 : (range < 1_000.0 ? 0.16 : 0.07);
 
-		tx = tx + alpha * (ex - tx);
-		ty = ty + alpha * (ey - ty);
-		tz = tz + 0.72 * (ez - tz);
-		tvx = tvx + beta * (measVx - tvx);
-		tvy = tvy + beta * (measVy - tvy);
-		tvz = tvz + 0.22 * (measVz - tvz);
+		tx += alpha * resX;
+		ty += alpha * resY;
+		tz += 0.65 * resZ;
+		tvx += (beta / dt) * resX;
+		tvy += (beta / dt) * resY;
+		tvz = GeoMath.clamp(tvz + (0.08 / dt) * resZ, -3.5, 3.5);
 
 		double spd = Math.hypot(tvx, tvy);
 		if (spd > MAX_TRACKED_SUB_SPEED) {
-			tvx *= MAX_TRACKED_SUB_SPEED / spd;
-			tvy *= MAX_TRACKED_SUB_SPEED / spd;
+			double scale = MAX_TRACKED_SUB_SPEED / spd;
+			tvx *= scale;
+			tvy *= scale;
 		}
 
-		prevEchoTick = tick;
-		prevEchoX = ex;
-		prevEchoY = ey;
-		prevEchoZ = ez;
 		lastEchoTick = tick;
 	}
 
@@ -355,24 +354,30 @@ public final class HeliumTorpedo implements TorpedoController {
 		double horizDist = Math.hypot(dx, dy);
 		double desiredHeading = GeoMath.bearingTo(pos.x(), pos.y(), aimX, aimY);
 
-		// True Proportional Navigation augmentation in terminal phase.
-		if (terminal && horizDist > 25.0) {
+		// True Proportional Navigation augmentation using LOS to actual filtered target (tx, ty), not lead point.
+		if (terminal && targetDist > 25.0) {
+			double rtx = tx - pos.x();
+			double rty = ty - pos.y();
 			double rvx = tvx - Math.sin(pose.heading()) * speed;
 			double rvy = tvy - Math.cos(pose.heading()) * speed;
-			double losRate = (dx * rvy - dy * rvx) / (dx * dx + dy * dy + 25.0);
+			double losRate = (rtx * rvy - rty * rvx) / (rtx * rtx + rty * rty + 25.0);
 			// Clamp PN correction to avoid violent oscillations from sonar jitter.
-			double pnLead = GeoMath.clamp(PN_NAV_GAIN * losRate * Math.min(horizDist / speed, 2.5),
+			double pnLead = GeoMath.clamp(PN_NAV_GAIN * losRate * Math.min(targetDist / speed, 2.5),
 					-Math.toRadians(28.0), Math.toRadians(28.0));
 			desiredHeading = GeoMath.normalizeAngle(desiredHeading - pnLead * 0.45);
 		}
 
 		// Local multi-ray avoidance around shallow ridges/islands.
 		double clearance = computeClearance(targetDist);
-		double safeZ = safeDepthAlong(pos.x(), pos.y(), pose.heading(), aimZ, clearance);
+		double[] safeInfo = safeDepthAlong(pos.x(), pos.y(), pos.z(), pose.heading(), aimZ, clearance, targetDist);
+		double safeZ = safeInfo[0];
+		double obsDist = safeInfo[1];
 		if (terrain != null) {
 			desiredHeading = avoidTerrainHeading(pos.x(), pos.y(), pose.heading(), desiredHeading,
 					Math.min(MIN_SURFACE_DEPTH - 6.0, safeZ + 22.0), targetDist < 300.0 ? 180.0 : 380.0);
-			safeZ = safeDepthAlong(pos.x(), pos.y(), desiredHeading, aimZ, clearance);
+			safeInfo = safeDepthAlong(pos.x(), pos.y(), pos.z(), desiredHeading, aimZ, clearance, targetDist);
+			safeZ = safeInfo[0];
+			obsDist = safeInfo[1];
 		}
 
 		// Tight rudder control during terminal intercept without hitting stall unnecessarily.
@@ -381,7 +386,12 @@ public final class HeliumTorpedo implements TorpedoController {
 		double rudder = GeoMath.clamp(hErr / rudderScale, -1.0, 1.0);
 
 		double depthErr = safeZ - pos.z();
-		double desiredPitch = GeoMath.clamp(Math.atan2(depthErr, Math.max(horizDist, terminal ? 45.0 : 85.0)),
+		// When terrain forces a climb above aimZ, divide by distance to the ridge instead of
+		// horizDist to a 4km target (which produced ~2° climbs straight into underwater cliffs!).
+		double pitchDenom = (safeZ > aimZ + 2.0 && obsDist < Double.POSITIVE_INFINITY)
+				? Math.max(40.0, obsDist * 0.70)
+				: Math.max(horizDist, terminal ? 45.0 : 85.0);
+		double desiredPitch = GeoMath.clamp(Math.atan2(depthErr, pitchDenom),
 				-Math.toRadians(34.0), Math.toRadians(34.0));
 		double pErr = desiredPitch - pose.pitch();
 		double sternPlanes = GeoMath.clamp(pErr / Math.toRadians(13.0), -1.0, 1.0);
@@ -403,21 +413,28 @@ public final class HeliumTorpedo implements TorpedoController {
 		return TERMINAL_CLEARANCE + frac * (TRANSIT_CLEARANCE - TERMINAL_CLEARANCE);
 	}
 
-	private double safeDepthAlong(double x, double y, double heading, double desiredZ, double clearance) {
+	private double[] safeDepthAlong(double x, double y, double currentZ, double heading, double desiredZ,
+			double clearance, double targetDist) {
 		if (terrain == null) {
-			return Math.min(desiredZ, MIN_SURFACE_DEPTH);
+			return new double[]{Math.min(desiredZ, MIN_SURFACE_DEPTH), Double.POSITIVE_INFINITY};
 		}
+		// Never climb over a ridge sitting *behind* the target during terminal intercept!
+		double maxCheck = Math.min(300.0, Math.max(40.0, targetDist + 20.0));
 		double worst = terrain.elevationAt(x, y);
+		double obsDist = (worst + clearance > currentZ - 2.0) ? 40.0 : Double.POSITIVE_INFINITY;
 		double sinH = Math.sin(heading);
 		double cosH = Math.cos(heading);
-		for (double d = 50.0; d <= 260.0; d += 50.0) {
+		for (double d = 20.0; d <= maxCheck; d += 25.0) {
 			double f = terrain.elevationAt(x + sinH * d, y + cosH * d);
 			if (f > worst) {
 				worst = f;
 			}
+			if (obsDist == Double.POSITIVE_INFINITY && f + clearance > currentZ - 2.0) {
+				obsDist = d;
+			}
 		}
 		double safeFloor = worst + clearance;
-		return Math.min(Math.max(desiredZ, safeFloor), MIN_SURFACE_DEPTH);
+		return new double[]{Math.min(Math.max(desiredZ, safeFloor), MIN_SURFACE_DEPTH), obsDist};
 	}
 
 	private double avoidTerrainHeading(double x, double y, double currentHeading, double desiredHeading,
